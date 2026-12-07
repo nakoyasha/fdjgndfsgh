@@ -20,7 +20,7 @@ set(LEGACY_FLAGS
     -Werror=return-type           # a missing return is UB that clang turns
                                   # into crashes on arm64: keep it fatal
     -Wformat -Werror=format-security
-    -Wno-deprecated-register -Wno-invalid-source-encoding -Wno-dangling-else
+    -Wno-deprecated-register -Wno-invalid-source-encoding -Wno-dangling-else -Wno-c++11-narrowing
 )
 
 # ---------------------------------------------------------------------------

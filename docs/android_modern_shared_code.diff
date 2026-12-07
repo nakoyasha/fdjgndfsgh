@@ -1,0 +1,2099 @@
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/App.h /home/claude/src/handheld/src/App.h
+--- r/handheld/src/App.h	2026-12-07 20:49:03.000000000 +0000
++++ /home/claude/src/handheld/src/App.h	2026-12-07 22:24:15.269430823 +0000
+@@ -68,6 +68,12 @@
+ 	virtual void draw() {}
+ 	virtual void update() {};// = 0;
+ 	virtual void setSize(int width, int height) {}
++	// Safe-area insets in physical pixels (display cutout, rounded corners, visible
++	// system bars). The full surface is still rendered; only the GUI is kept inside.
++	virtual void setSafeAreaInsets(int left, int top, int right, int bottom) {}
++	// Called when the app is about to go to the background. Modern Android may
++	// kill a backgrounded process at any time, so persist state here.
++	virtual void onAppSuspended() {}
+ 	
+ 	virtual void quit() { _finished = true; }
+ 	virtual bool wantToQuit() { return _finished; }
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/AppPlatform_android.h /home/claude/src/handheld/src/AppPlatform_android.h
+--- r/handheld/src/AppPlatform_android.h	2026-12-07 20:49:03.000000000 +0000
++++ /home/claude/src/handheld/src/AppPlatform_android.h	2026-12-07 22:26:16.955231188 +0000
+@@ -9,20 +9,43 @@
+ #include <cmath>
+ #include <exception>
+ #include <android/native_activity.h>
++//
++// Scoped JNI environment access.
++//  - Attaches the calling thread if needed (the game thread is attached once
++//    for its lifetime in android_main, so normally this is a no-op).
++//  - Pushes a local reference frame, so the local refs created by a call
++//    (strings, arrays, ...) are released when the scope ends. Without this a
++//    permanently attached native thread leaks local references until ART
++//    aborts with "local reference table overflow".
++//  - Clears any pending Java exception so it can't crash the next JNI call.
++//
+ class JVMAttacher {
+ public:
+     JVMAttacher(JavaVM* vm)
+     :   _vm(vm),
++        _env(NULL),
+         _isAttached(false),
+-        _env(NULL)
++        _hasFrame(false)
+     {
+-        if( _vm->GetEnv((void**)&_env, JNI_VERSION_1_4 ) != JNI_OK ) {
++        if (!_vm) return;
++        if( _vm->GetEnv((void**)&_env, JNI_VERSION_1_6 ) != JNI_OK ) {
++            _env = NULL;
+             _vm->AttachCurrentThread(&_env, NULL);
+             _isAttached = _env != NULL;
+         }
++        if (_env && _env->PushLocalFrame(32) == 0)
++            _hasFrame = true;
+     }
+ 
+     ~JVMAttacher() {
++        if (_env) {
++            if (_env->ExceptionCheck()) {
++                _env->ExceptionDescribe();
++                _env->ExceptionClear();
++            }
++            if (_hasFrame)
++                _env->PopLocalFrame(NULL);
++        }
+         forceDetach();
+     }
+ 
+@@ -40,6 +63,7 @@
+     JavaVM* _vm;
+     JNIEnv* _env;
+     bool    _isAttached;
++    bool    _hasFrame;
+ };
+ 
+ class AppPlatform_android: public AppPlatform
+@@ -184,22 +208,26 @@
+         _vm = vm;
+         _isInited = true;
+ 
+-        return JNI_VERSION_1_4;
++        return JNI_VERSION_1_6;
+     }
+ 
+     // Stuff that should only be written once, e.g. device specs
+     // @note: This is called after instance is set, BUT this will
+     //        be rewritten later on anyway
+     int initConsts() {
++        if (!_isInited || !instance) return -1;
+ 
+         JVMAttacher ta(_vm);
+         JNIEnv* env = ta.getEnv();
++        if (!env) return -1;
+ 
+         jmethodID fWidth = env->GetMethodID( _activityClass, "getScreenWidth", "()I");
+         jmethodID fHeight = env->GetMethodID( _activityClass, "getScreenHeight", "()I");
++        if (env->ExceptionCheck()) { env->ExceptionClear(); return -1; }
+ 
+-        _screenWidth = env->CallIntMethod(instance, fWidth);
+-        _screenHeight = env->CallIntMethod(instance, fHeight);
++        if (fWidth)  _screenWidth = env->CallIntMethod(instance, fWidth);
++        if (fHeight) _screenHeight = env->CallIntMethod(instance, fHeight);
++        return 0;
+     }
+ 
+     void tick() {
+@@ -260,21 +288,29 @@
+         JNIEnv* env = ta.getEnv();
+ 
+         jobjectArray sa = (jobjectArray) env->CallObjectMethod(instance, _methodUserInputString);
++        StringVector out;
++        if (!sa)
++            return out;
+         jsize len = env->GetArrayLength(sa);
+ 
+-        StringVector out;
+         for (int i = 0; i < len; ++i) {
+-
+             jstring s = (jstring)env->GetObjectArrayElement(sa, i);
+-            int length = env->GetStringLength (s);
+-            if (length > 1023)
+-                length = 1023;
+-            static char buf[1024];
++            if (!s) {
++                out.push_back(std::string());
++                continue;
++            }
++            char buf[1024];
+ 
+             // Only supporting 7 bit chars, right now
+             const char* str = env->GetStringUTFChars(s, 0);
+-            strncpy(buf, str, 1023);
+-            buf[1023] = 0;
++            if (str) {
++                strncpy(buf, str, 1023);
++                buf[1023] = 0;
++                env->ReleaseStringUTFChars(s, str);
++            } else {
++                buf[0] = 0;
++            }
++            env->DeleteLocalRef(s);
+ 
+             out.push_back(std::string(buf));
+         }
+@@ -384,6 +420,8 @@
+ 
+         jsize len = env->GetArrayLength(arr);
+         int numPixels = len-2;
++        if (numPixels <= 0)
++            return TextureData();
+ 
+         // pixels = [width, height, p_0, p_1, ..., p_numPixels-1]
+         int* pixels = new int[numPixels];
+@@ -399,7 +437,7 @@
+ 
+         //LOGI("Read-Image-Data: Decided file size to be: %d x %d (len %d)\n", w, h, len);
+ 
+-        env->ReleaseIntArrayElements(arr, body, 0);
++        env->ReleaseIntArrayElements(arr, body, JNI_ABORT); // read-only
+   //      LOGI("loadtexture: 9\n");
+ 
+         // Set the result
+@@ -426,10 +464,7 @@
+ 
+ 		jsize len = env->GetArrayLength(arr);
+ 		BinaryBlob blob(new unsigned char[len], len);
+-		jbyte* body = env->GetByteArrayElements(arr, 0);
+-		memcpy(blob.data, body, len);
+-
+-		env->ReleaseByteArrayElements(arr, body, 0);
++		env->GetByteArrayRegion(arr, 0, len, (jbyte*)blob.data);
+ 		return blob;
+ 	}
+ 
+@@ -442,10 +477,13 @@
+ 
+         std::string out;
+         jstring dateString = (jstring)env->CallObjectMethod(instance, _methodGetDateString, s);
++        if (!dateString)
++            return out;
+         const char* str = env->GetStringUTFChars(dateString, NULL);
+-        if (str)
++        if (str) {
+             out = str;
+-        env->ReleaseStringUTFChars(dateString, str);
++            env->ReleaseStringUTFChars(dateString, str);
++        }
+         return out;
+     }
+ 
+@@ -458,10 +496,13 @@
+ 
+ 		std::string out;
+ 		jstring stringVar = (jstring)env->CallObjectMethod(instance, _methodGetPlatformStringVar, s);
++		if (!stringVar)
++			return out;
+ 		const char* str = env->GetStringUTFChars(stringVar, NULL);
+-		if (str)
++		if (str) {
+ 			out = str;
+-		env->ReleaseStringUTFChars(stringVar, str);
++			env->ReleaseStringUTFChars(stringVar, str);
++		}
+ 		return out;
+ 	}
+ 
+@@ -555,7 +596,7 @@
+ 
+     static __inline bool isSquare(int n) {
+         int L = n & 0xf;
+-        if ((1 << L) & 0x213 == 0) return false;
++        if (((1 << L) & 0x213) == 0) return false;
+ 
+         int t = (int) sqrt((double) n) + 0.5;
+         return t*t == n;
+@@ -607,6 +648,7 @@
+ 		}
+ 	}
+ 	virtual int getKeyFromKeyCode(int keyCode, int metaState, int deviceId) {
++		if (!_isInited || !_methodGetKeyFromKeyCode) return 0;
+ 		JVMAttacher ta(_vm);
+ 		JNIEnv* env = ta.getEnv();
+ 
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/NinecraftApp.cpp /home/claude/src/handheld/src/NinecraftApp.cpp
+--- r/handheld/src/NinecraftApp.cpp	2026-12-07 20:49:03.000000000 +0000
++++ /home/claude/src/handheld/src/NinecraftApp.cpp	2026-12-07 22:26:26.369918184 +0000
+@@ -6,6 +6,7 @@
+ #endif
+ 
+ #include <errno.h>
++#include <signal.h>
+ 
+ #include "platform/input/Mouse.h"
+ #include "platform/input/Multitouch.h"
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/Minecraft.cpp /home/claude/src/handheld/src/client/Minecraft.cpp
+--- r/handheld/src/client/Minecraft.cpp	2026-12-07 20:49:04.000000000 +0000
++++ /home/claude/src/handheld/src/client/Minecraft.cpp	2026-12-07 22:52:25.479570046 +0000
+@@ -1,4 +1,8 @@
+ #include "Minecraft.h"
++#include "../world/level/storage/FolderMethods.h"
++#ifndef STANDALONE_SERVER
++#include "renderer/gles.h"
++#endif
+ 
+ #if defined(APPLE_DEMO_PROMOTION)
+     #define NO_NETWORK
+@@ -179,6 +183,8 @@
+ 	screenChooser(this),
+ #endif
+ 	width(1), height(1),
++	fullWidth(1), fullHeight(1),
++	safeLeft(0), safeTop(0), safeRight(0), safeBottom(0),
+ 	//_respawnPlayerTicks(-1),
+ #ifdef __APPLE__
+     _isSuperFast(false),
+@@ -188,6 +194,7 @@
+ 	reserved_d1(0),reserved_d2(0),
+ 	reserved_f1(0),reserved_f2(0)
+ {
++	_reqSafeInsets[0] = _reqSafeInsets[1] = _reqSafeInsets[2] = _reqSafeInsets[3] = 0;
+ //#ifdef ANDROID
+ 
+ #if defined(NO_NETWORK)
+@@ -1040,6 +1047,26 @@
+ 	return netCallback != NULL;
+ }
+ 
++void Minecraft::onAppSuspended() {
++#ifndef STANDALONE_SERVER
++	if (isGeneratingLevel || !_hasSignaledGeneratingLevelFinished)
++		return;
++	if (level == NULL || !isLevelGenerated())
++		return;
++
++	// Show the pause menu so the player comes back to a paused game
++	pauseGame(false);
++
++	// Persist everything: the process may be killed while in the background.
++	if (!level->isClientSide) {
++		level->saveLevelData();
++		level->saveGame();
++		if (level->getChunkSource())
++			level->getChunkSource()->saveAll(true);
++	}
++#endif
++}
++
+ void Minecraft::pauseGame(bool isBackPaused) {
+ #ifndef STANDALONE_SERVER
+ 	if (screen != NULL) return;
+@@ -1134,6 +1161,19 @@
+ void Minecraft::init()
+ {
+ 	options.minecraft = this;
++#if defined(ANDROID) && !defined(STANDALONE_SERVER)
++	// The process working directory on Android is "/", so the relative
++	// "options.txt" could never be written. Keep it next to the worlds.
++	if (!externalStoragePath.empty()) {
++		std::string dir = externalStoragePath + "/games";
++		createFolderIfNotExists(dir.c_str());
++		dir += "/com.mojang";
++		createFolderIfNotExists(dir.c_str());
++		dir += "/minecraftpe";
++		createFolderIfNotExists(dir.c_str());
++		options.setOptionsFilePath(dir + "/options.txt");
++	}
++#endif
+ 	options.initDefaultValues();
+ #ifndef STANDALONE_SERVER
+ 	checkGlError("Init enter");
+@@ -1165,10 +1205,38 @@
+ 
+ }
+ 
++void Minecraft::setSafeAreaInsets(int left, int top, int right, int bottom) {
++	if (left < 0) left = 0;
++	if (top < 0) top = 0;
++	if (right < 0) right = 0;
++	if (bottom < 0) bottom = 0;
++	if (left == _reqSafeInsets[0] && top == _reqSafeInsets[1] &&
++		right == _reqSafeInsets[2] && bottom == _reqSafeInsets[3])
++		return;
++	_reqSafeInsets[0] = left; _reqSafeInsets[1] = top;
++	_reqSafeInsets[2] = right; _reqSafeInsets[3] = bottom;
++	// Re-layout using the current surface size (no-op before the first setSize)
++	if (fullWidth > 1 && fullHeight > 1)
++		setSize(fullWidth, fullHeight);
++}
++
+ void Minecraft::setSize(int w, int h) {
+ #ifndef STANDALONE_SERVER
+     transformResolution(&w, &h);
+ 
++	fullWidth  = w;
++	fullHeight = h;
++
++	// Shrink the GUI rectangle to the safe area, but never to something unusable
++	// (e.g. bogus insets during a window transition).
++	int l = _reqSafeInsets[0], t = _reqSafeInsets[1], r = _reqSafeInsets[2], b = _reqSafeInsets[3];
++	if (l + r > w / 3) { l = r = 0; }
++	if (t + b > h / 3) { t = b = 0; }
++	safeLeft = l; safeTop = t; safeRight = r; safeBottom = b;
++	w -= l + r;
++	h -= t + b;
++	gles_setGuiOrigin(l, b);
++
+ 	width  = w;
+ 	height = h;
+ 
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/Minecraft.h /home/claude/src/handheld/src/client/Minecraft.h
+--- r/handheld/src/client/Minecraft.h	2026-12-07 20:49:04.000000000 +0000
++++ /home/claude/src/handheld/src/client/Minecraft.h	2026-12-07 22:24:15.269675462 +0000
+@@ -56,6 +56,8 @@
+ 
+ 	void init();
+ 	void setSize(int width, int height);
++	virtual void setSafeAreaInsets(int left, int top, int right, int bottom);
++	virtual void onAppSuspended();
+ 	void reloadOptions();
+ 
+ 	bool supportNonTouchScreen();
+@@ -136,8 +138,18 @@
+ 
+ 	void _reloadInput();
+ public:
++	// GUI/input space: the safe area (full surface minus insets), in pixels.
++	// Everything 2D (screens, HUD, touch controls) lives in this rectangle.
+ 	int width;
+ 	int height;
++	// The whole render surface, in pixels. The 3D world is rendered to all of it.
++	int fullWidth;
++	int fullHeight;
++	// Effective safe-area insets in pixels (left/top/right/bottom of the full surface).
++	int safeLeft, safeTop, safeRight, safeBottom;
++private:
++	int _reqSafeInsets[4]; // as reported by the platform, before sanity clamping
++public:
+ 
+ 	// Vars that the platform is allowed to use in the future
+ 	int commandPort;
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/Options.h /home/claude/src/handheld/src/client/Options.h
+--- r/handheld/src/client/Options.h	2026-12-07 20:49:04.000000000 +0000
++++ /home/claude/src/handheld/src/client/Options.h	2026-12-07 22:52:25.478852552 +0000
+@@ -320,6 +320,9 @@
+     static bool readInt(const std::string& string, int& value);
+ 	static bool readBool(const std::string& string, bool& value);
+ 
++public:
++	// Where options.txt lives (platforms whose working directory isn't writable)
++	void setOptionsFilePath(const std::string& path) { optionsFile.setSettingsPath(path); }
+ private:
+ 	OptionsFile optionsFile;
+ 	
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/OptionsFile.h /home/claude/src/handheld/src/client/OptionsFile.h
+--- r/handheld/src/client/OptionsFile.h	2026-12-07 20:49:04.000000000 +0000
++++ /home/claude/src/handheld/src/client/OptionsFile.h	2026-12-07 22:52:25.478467263 +0000
+@@ -11,6 +11,7 @@
+ 	OptionsFile();
+     void save(const StringVector& settings);
+ 	StringVector getOptionStrings();
++	void setSettingsPath(const std::string& path) { settingsPath = path; }
+ 	
+ private:
+ 	std::string settingsPath;
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/gui/Gui.cpp /home/claude/src/handheld/src/client/gui/Gui.cpp
+--- r/handheld/src/client/gui/Gui.cpp	2026-12-07 20:49:04.000000000 +0000
++++ /home/claude/src/handheld/src/client/gui/Gui.cpp	2026-12-07 22:23:06.597469624 +0000
+@@ -489,7 +489,7 @@
+ 	GLuint y = minecraft->height - (GLuint)(GuiScale * (bbox.y + bbox.h));
+ 	GLuint w = (GLuint)(GuiScale * bbox.w);
+ 	GLuint h = (GLuint)(GuiScale * bbox.h);
+-	glScissor(x, y, w, h);
++	glScissorGui(x, y, w, h);
+ }
+ 
+ float Gui::cubeSmoothStep(float percentage, float min, float max) {
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/gui/Screen.cpp /home/claude/src/handheld/src/client/gui/Screen.cpp
+--- r/handheld/src/client/gui/Screen.cpp	2026-12-07 20:49:04.000000000 +0000
++++ /home/claude/src/handheld/src/client/gui/Screen.cpp	2026-12-07 22:23:24.950415082 +0000
+@@ -1,4 +1,5 @@
+ #include "Screen.h"
++#include <cmath>
+ #include "components/Button.h"
+ #include "components/TextBox.h"
+ #include "../Minecraft.h"
+@@ -108,7 +109,12 @@
+ void Screen::renderBackground( int vo )
+ {
+ 	if (minecraft->isLevelGenerated()) {
+-		fillGradient(0, 0, width, height, 0xc0101010, 0xd0101010);
++		// Extend the dimming into the safe-area margins (cutout etc.)
++		const int x0 = -(int)ceilf(minecraft->safeLeft   * Gui::InvGuiScale);
++		const int y0 = -(int)ceilf(minecraft->safeTop    * Gui::InvGuiScale);
++		const int x1 = width  + (int)ceilf(minecraft->safeRight  * Gui::InvGuiScale);
++		const int y1 = height + (int)ceilf(minecraft->safeBottom * Gui::InvGuiScale);
++		fillGradient(x0, y0, x1, y1, 0xc0101010, 0xd0101010);
+ 	} else {
+ 		renderDirtBackground(vo);
+ 	}
+@@ -123,12 +129,17 @@
+ 	glColor4f2(1, 1, 1, 1);
+ 	float s = 32;
+ 	float fvo = (float) vo;
++	// Cover the whole surface, including the safe-area margins (cutout etc.)
++	const float x0 = -minecraft->safeLeft   * Gui::InvGuiScale;
++	const float y0 = -minecraft->safeTop    * Gui::InvGuiScale;
++	const float x1 = width  + minecraft->safeRight  * Gui::InvGuiScale;
++	const float y1 = height + minecraft->safeBottom * Gui::InvGuiScale;
+ 	t.begin();
+ 	t.color(0x404040);
+-	t.vertexUV(0, (float)height, 0, 0, height / s + fvo);
+-	t.vertexUV((float)width, (float)height, 0, width / s, (float)height / s + fvo);
+-	t.vertexUV((float)width, 0, 0, (float)width / s, 0 + fvo);
+-	t.vertexUV(0, 0, 0, 0, 0 + fvo);
++	t.vertexUV(x0, y1, 0, x0 / s, y1 / s + fvo);
++	t.vertexUV(x1, y1, 0, x1 / s, y1 / s + fvo);
++	t.vertexUV(x1, y0, 0, x1 / s, y0 / s + fvo);
++	t.vertexUV(x0, y0, 0, x0 / s, y0 / s + fvo);
+ 	t.draw();
+ }
+ 
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/gui/components/InventoryPane.cpp /home/claude/src/handheld/src/client/gui/components/InventoryPane.cpp
+--- r/handheld/src/client/gui/components/InventoryPane.cpp	2026-12-07 20:49:04.000000000 +0000
++++ /home/claude/src/handheld/src/client/gui/components/InventoryPane.cpp	2026-12-07 22:23:06.597058499 +0000
+@@ -65,7 +65,7 @@
+ 	GLuint y = mc->height - (GLuint)(screenScale * (bbox.y + bbox.h));
+ 	GLuint w = (GLuint)(screenScale * bbox.w);
+ 	GLuint h = (GLuint)(screenScale * bbox.h);
+-	glScissor(x, y, w, h);
++	glScissorGui(x, y, w, h);
+ 
+ 	Tesselator& t = Tesselator::instance;
+ 
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/gui/components/ItemPane.cpp /home/claude/src/handheld/src/client/gui/components/ItemPane.cpp
+--- r/handheld/src/client/gui/components/ItemPane.cpp	2026-12-07 20:49:04.000000000 +0000
++++ /home/claude/src/handheld/src/client/gui/components/ItemPane.cpp	2026-12-07 22:23:06.596870004 +0000
+@@ -59,7 +59,7 @@
+ 	GLuint y = physicalScreenHeight - (GLuint)(screenScale * (bbox.y + bbox.h));
+ 	GLuint w = (GLuint)(screenScale * bbox.w);
+ 	GLuint h = (GLuint)(screenScale * bbox.h);
+-	glScissor(x, y, w, h);
++	glScissorGui(x, y, w, h);
+ 
+ 	Tesselator& t = Tesselator::instance;
+ 
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/renderer/GameRenderer.cpp /home/claude/src/handheld/src/client/renderer/GameRenderer.cpp
+--- r/handheld/src/client/renderer/GameRenderer.cpp	2026-12-07 20:49:06.000000000 +0000
++++ /home/claude/src/handheld/src/client/renderer/GameRenderer.cpp	2026-12-07 22:23:20.464826425 +0000
+@@ -103,9 +103,9 @@
+     if (zoom != 1) {
+         glTranslatef2((float) zoom_x, (float) -zoom_y, 0);
+ 		glScalef2(zoom, zoom, 1);
+-        gluPerspective(_setupCameraFov = getFov(a, true), mc->width / (float) mc->height, 0.05f, renderDistance);
++        gluPerspective(_setupCameraFov = getFov(a, true), mc->fullWidth / (float) mc->fullHeight, 0.05f, renderDistance);
+     } else {
+-        gluPerspective(_setupCameraFov = getFov(a, true), mc->width / (float) mc->height, 0.05f, renderDistance);
++        gluPerspective(_setupCameraFov = getFov(a, true), mc->fullWidth / (float) mc->fullHeight, 0.05f, renderDistance);
+     }
+ 
+     glMatrixMode(GL_MODELVIEW);
+@@ -189,7 +189,7 @@
+ 		TIMER_POP();
+ 
+ 	} else {
+-        glViewport(0, 0, mc->width, mc->height);
++        glViewport(0, 0, mc->fullWidth, mc->fullHeight);
+         glMatrixMode(GL_PROJECTION);
+         glLoadIdentity2();
+         glMatrixMode(GL_MODELVIEW);
+@@ -252,7 +252,7 @@
+         }
+ 
+ 		TIMER_POP_PUSH("clear");
+-		glViewport(0, 0, mc->width, mc->height);
++		glViewport(0, 0, mc->fullWidth, mc->fullHeight);
+ 		setupClearColor(a);
+ 
+         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+@@ -264,7 +264,7 @@
+ 
+ 		if (useScreenScissor) {
+ 			glEnable2(GL_SCISSOR_TEST);
+-			glScissor(	screenScissorArea.x, screenScissorArea.y,
++			glScissorGui(	screenScissorArea.x, screenScissorArea.y,
+ 						screenScissorArea.w, screenScissorArea.h);
+ 		}
+ 		
+@@ -612,10 +612,11 @@
+ 
+     _shTicks = -1;
+ 
+-    int vp[4] = {0, 0, mc->width, mc->height};
++    // Input coordinates are relative to the safe area; unproject on the full surface.
++    int vp[4] = {0, 0, mc->fullWidth, mc->fullHeight};
+     float pt[3];
+-    float x = mc->inputHolder->mousex;
+-    float y = mc->height - mc->inputHolder->mousey;
++    float x = mc->inputHolder->mousex + mc->safeLeft;
++    float y = mc->fullHeight - (mc->inputHolder->mousey + mc->safeTop);
+ 
+     //sw.start();
+ 
+@@ -854,9 +855,6 @@
+ 
+ void GameRenderer::setupGuiScreen( bool clearColorBuffer )
+ {
+-	int screenWidth = (int)(mc->width * Gui::InvGuiScale);
+-	int screenHeight = (int)(mc->height * Gui::InvGuiScale);
+-
+ 	// Setup GUI render mode
+ 	GLbitfield clearBits = clearColorBuffer?
+ 			GL_DEPTH_BUFFER_BIT|GL_COLOR_BUFFER_BIT
+@@ -864,7 +862,16 @@
+ 	glClear(clearBits);
+ 	glMatrixMode(GL_PROJECTION);
+ 	glLoadIdentity2();
+-	glOrthof(0, (GLfloat)screenWidth, (GLfloat)screenHeight, 0, 2000, 3000);
++	// The viewport covers the full surface; shift/extend the ortho projection so
++	// GUI coordinate (0,0) is the top-left of the safe area and
++	// (width, height) * InvGuiScale its bottom-right. Content drawn outside that (backgrounds)
++	// still reaches the screen edges.
++	glViewport(0, 0, mc->fullWidth, mc->fullHeight);
++	const GLfloat l = -mc->safeLeft   * Gui::InvGuiScale;
++	const GLfloat t = -mc->safeTop    * Gui::InvGuiScale;
++	const GLfloat r = (mc->width  + mc->safeRight)  * Gui::InvGuiScale;
++	const GLfloat b = (mc->height + mc->safeBottom) * Gui::InvGuiScale;
++	glOrthof(l, r, b, t, 2000, 3000);
+ 	glMatrixMode(GL_MODELVIEW);
+ 	glLoadIdentity2();
+ 	glTranslatef2(0, 0, -2000);
+@@ -885,7 +892,7 @@
+ 			if (fov != _setupCameraFov) {
+ 				glMatrixMode(GL_PROJECTION);
+ 				glLoadIdentity();
+-				gluPerspective(fov, mc->width / (float) mc->height, 0.05f, renderDistance);
++				gluPerspective(fov, mc->fullWidth / (float) mc->fullHeight, 0.05f, renderDistance);
+ 				glMatrixMode(GL_MODELVIEW);
+ 			}
+             itemInHandRenderer->render(a);
+@@ -926,7 +933,7 @@
+ 	glMatrixMode(GL_PROJECTION);
+ 	glPushMatrix2();
+ 	glLoadIdentity2();
+-	gluPerspective(_setupCameraFov = getFov(a, true), mc->width / (float) mc->height, 2, renderDistance * 512);
++	gluPerspective(_setupCameraFov = getFov(a, true), mc->fullWidth / (float) mc->fullHeight, 2, renderDistance * 512);
+ 	glMatrixMode(GL_MODELVIEW);
+ 	glPushMatrix2();
+ 	setupFog(0);
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/renderer/LevelRenderer.cpp /home/claude/src/handheld/src/client/renderer/LevelRenderer.cpp
+--- r/handheld/src/client/renderer/LevelRenderer.cpp	2026-12-07 20:49:06.000000000 +0000
++++ /home/claude/src/handheld/src/client/renderer/LevelRenderer.cpp	2026-12-07 22:23:06.599463951 +0000
+@@ -1279,7 +1279,7 @@
+ 	static char filename[256];
+ 	sprintf(filename, "%s/games/com.mojang/img_%.4d.jpg", mc->externalStoragePath.c_str(), getTimeMs());
+ 
+-	mc->platform()->saveScreenshot(filename, mc->width, mc->height);
++	mc->platform()->saveScreenshot(filename, mc->fullWidth, mc->fullHeight);
+ }
+ 
+ void LevelRenderer::levelEvent(Player* player, int type, int x, int y, int z, int data) {
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/renderer/Tesselator.cpp /home/claude/src/handheld/src/client/renderer/Tesselator.cpp
+--- r/handheld/src/client/renderer/Tesselator.cpp	2026-12-07 20:49:06.000000000 +0000
++++ /home/claude/src/handheld/src/client/renderer/Tesselator.cpp	2026-12-07 22:49:53.978949459 +0000
+@@ -37,7 +37,7 @@
+ 
+ 	char* a = (char*)&_varray[0];
+ 	char* b = (char*)&_varray[1];
+-	LOGI("Vsize: %lu, %d\n", sizeof(VERTEX), (b-a));
++	LOGI("Vsize: %d, %d\n", (int)sizeof(VERTEX), (int)(b-a));
+ }
+ 
+ Tesselator::~Tesselator()
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/renderer/gles.cpp /home/claude/src/handheld/src/client/renderer/gles.cpp
+--- r/handheld/src/client/renderer/gles.cpp	2026-12-07 20:49:06.000000000 +0000
++++ /home/claude/src/handheld/src/client/renderer/gles.cpp	2026-12-07 22:23:06.596625768 +0000
+@@ -2,6 +2,20 @@
+ #include <cmath>
+ #include <cstdio>
+ 
++static int s_guiOriginX = 0;
++static int s_guiOriginY = 0;
++
++void gles_setGuiOrigin(int leftPx, int bottomPx) {
++	s_guiOriginX = leftPx;
++	s_guiOriginY = bottomPx;
++}
++int gles_guiOriginX() { return s_guiOriginX; }
++int gles_guiOriginY() { return s_guiOriginY; }
++
++void glScissorGui(GLint x, GLint y, GLsizei w, GLsizei h) {
++	glScissor(x + s_guiOriginX, y + s_guiOriginY, w, h);
++}
++
+ static const float __glPi = 3.14159265358979323846f;
+ 
+ static void __gluMakeIdentityf(GLfloat m[16]);
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/client/renderer/gles.h /home/claude/src/handheld/src/client/renderer/gles.h
+--- r/handheld/src/client/renderer/gles.h	2026-12-07 20:49:06.000000000 +0000
++++ /home/claude/src/handheld/src/client/renderer/gles.h	2026-12-07 22:23:06.596256711 +0000
+@@ -139,4 +139,15 @@
+ 
+ 
+ 
++//
++// Safe-area support: the GUI is laid out inside the safe rectangle of the
++// surface (outside display cutouts etc). Every glScissor() call made by GUI code
++// computes coordinates relative to that rectangle, so they go through
++// glScissorGui(), which adds the rectangle's bottom-left corner (GL origin).
++//
++void gles_setGuiOrigin(int leftPx, int bottomPx);
++int  gles_guiOriginX();
++int  gles_guiOriginY();
++void glScissorGui(GLint x, GLint y, GLsizei w, GLsizei h);
++
+ #endif /*NET_MINECRAFT_CLIENT_RENDERER__gles_H__ */
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/main_android.cpp /home/claude/src/handheld/src/main_android.cpp
+--- r/handheld/src/main_android.cpp	2026-12-07 20:49:04.000000000 +0000
++++ /home/claude/src/handheld/src/main_android.cpp	2026-12-07 22:37:25.753266043 +0000
+@@ -7,96 +7,128 @@
+ #endif
+ 
+ #include <pthread.h>
++#include <unistd.h>
++#include <string>
+ 
+-// References for JNI
+-static pthread_mutex_t g_activityMutex = PTHREAD_MUTEX_INITIALIZER;
+-static jobject g_pActivity  = 0;
+ static AppPlatform_android appPlatform;
+ 
+-static void setupExternalPath(struct android_app* state, MAIN_CLASS* app)
++//
++// Where worlds, options and screenshots are stored.
++//
++// Android 10+ no longer lets apps write to the root of shared storage
++// (/sdcard/games/...), so ask the activity for its app-specific directory
++// (Android/data/<package>/files, no permission needed, visible over USB).
++//
++static void setupExternalPath(JNIEnv* env, jobject activity, MAIN_CLASS* app)
+ {
+     LOGI("setupExternalPath");
+ 
+-    JNIEnv* env = state->activity->env;
+-    state->activity->vm->AttachCurrentThread(&env, NULL);
++    std::string path;
+ 
+-    if (env)
+-    {
+-        LOGI("Environment exists");
+-    }
+-    jclass clazz = env->FindClass("android/os/Environment");
+-    jmethodID method = env->GetStaticMethodID(clazz, "getExternalStorageDirectory", "()Ljava/io/File;");
+-    if (env->ExceptionOccurred()) {
++    jclass clazz = env->GetObjectClass(activity);
++    jmethodID method = env->GetMethodID(clazz, "getGameStoragePath", "()Ljava/lang/String;");
++    if (env->ExceptionCheck()) {
+         env->ExceptionDescribe();
++        env->ExceptionClear();
++        method = 0;
+     }
+-    jobject file = env->CallStaticObjectMethod(clazz, method);
+-
+-    jclass fileClass = env->GetObjectClass(file);
+-    jmethodID fileMethod = env->GetMethodID(fileClass, "getAbsolutePath", "()Ljava/lang/String;");
+-    jobject pathString = env->CallObjectMethod(file, fileMethod);
+-
+-    const char* str = env->GetStringUTFChars((jstring) pathString, NULL);
+-    app->externalStoragePath = str;
+-	app->externalCacheStoragePath = str;
+-    LOGI(str);
++    if (method) {
++        jstring jpath = (jstring)env->CallObjectMethod(activity, method);
++        if (env->ExceptionCheck()) {
++            env->ExceptionDescribe();
++            env->ExceptionClear();
++            jpath = NULL;
++        }
++        if (jpath) {
++            const char* str = env->GetStringUTFChars(jpath, NULL);
++            if (str) {
++                path = str;
++                env->ReleaseStringUTFChars(jpath, str);
++            }
++            env->DeleteLocalRef(jpath);
++        }
++    }
++    env->DeleteLocalRef(clazz);
+ 
+-    env->ReleaseStringUTFChars((jstring)pathString, str);
++    if (path.empty()) {
++        // Last resort: the internal data directory handed to NativeActivity
++        LOGW("getGameStoragePath failed, falling back to internal storage");
++        path = appPlatform._nativeActivity && appPlatform._nativeActivity->internalDataPath
++             ? appPlatform._nativeActivity->internalDataPath : ".";
++    }
+ 
+-    // We're done, detach!
+-    state->activity->vm->DetachCurrentThread();
++    app->externalStoragePath = path;
++    app->externalCacheStoragePath = path;
++    LOGI("Storage path: %s", path.c_str());
+ }
+ 
+ extern "C" {
+ JNIEXPORT jint JNICALL
+ 	JNI_OnLoad( JavaVM * vm, void * reserved )
+ 	{
+-		pthread_mutex_init(&g_activityMutex, 0);
+-		pthread_mutex_lock(&g_activityMutex);
+-
+-		LOGI("Entering OnLoad %d\n", pthread_self());
+-		return appPlatform.init(vm);
++		LOGI("Entering OnLoad\n");
++		const int res = appPlatform.init(vm);
++		// Always report a valid JNI version, even if a method lookup failed,
++		// so the library still loads (missing methods are null-checked later).
++		return res > 0 ? res : JNI_VERSION_1_6;
+ 	}
+ 
+-	// Register/save a reference to the java main activity instance
++	// Kept for binary compatibility with the Java side. The activity instance
++	// is taken from ANativeActivity::clazz in android_main() instead, which is
++	// valid for the whole lifetime of the native thread (and survives the
++	// activity being re-created in the same process).
+ 	JNIEXPORT void JNICALL
+ 	Java_com_mojang_minecraftpe_MainActivity_nativeRegisterThis(JNIEnv* env, jobject clazz) {
+-		LOGI("@RegisterThis %d\n", pthread_self());
+-		g_pActivity = (jobject)env->NewGlobalRef( clazz );
+-
+-		pthread_mutex_unlock(&g_activityMutex);
++		LOGI("@RegisterThis\n");
+ 	}
+ 
+-	// Unregister/delete the reference to the java main activity instance
+ 	JNIEXPORT void JNICALL
+ 	Java_com_mojang_minecraftpe_MainActivity_nativeUnregisterThis(JNIEnv* env, jobject clazz) {
+-		LOGI("@UnregisterThis %d\n", pthread_self());
+-		env->DeleteGlobalRef( g_pActivity ); 
+-		g_pActivity = 0;
+-
+-		pthread_mutex_destroy(&g_activityMutex);
++		LOGI("@UnregisterThis\n");
+ 	}
+ 
+ 	JNIEXPORT void JNICALL
+ 	Java_com_mojang_minecraftpe_MainActivity_nativeStopThis(JNIEnv* env, jobject clazz) {
+-			LOGI("Lost Focus!");
++		LOGI("Lost Focus!");
++	}
++
++	// Called from the UI thread whenever the window insets change.
++	// Values are in pixels of the game surface (the window is edge-to-edge).
++	JNIEXPORT void JNICALL
++	Java_com_mojang_minecraftpe_MainActivity_nativeOnSafeAreaChanged(JNIEnv* env, jobject clazz,
++			jint left, jint top, jint right, jint bottom) {
++		g_safeInsets[0] = left;
++		g_safeInsets[1] = top;
++		g_safeInsets[2] = right;
++		g_safeInsets[3] = bottom;
++		g_safeInsetsDirty = true;
++	}
++
++	// Android 13+ predictive back: the system delivers back through
++	// OnBackInvokedCallback instead of KEYCODE_BACK. Forward it to the game.
++	JNIEXPORT void JNICALL
++	Java_com_mojang_minecraftpe_MainActivity_nativeOnBackPressed(JNIEnv* env, jobject clazz) {
++		g_pendingBackPresses++;
+ 	}
+ }
+ 
+ static void internal_process_input(struct android_app* app, struct android_poll_source* source) {
+ 	AInputEvent* event = NULL;
+-	if (AInputQueue_getEvent(app->inputQueue, &event) >= 0) {
++	while (app->inputQueue && AInputQueue_getEvent(app->inputQueue, &event) >= 0) {
+ 		LOGV("New input event: type=%d\n", AInputEvent_getType(event));
+-		bool isBackButtonDown = AKeyEvent_getKeyCode(event) == AKEYCODE_BACK && AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN;
++		bool isBackButtonDown = AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY
++			&& AKeyEvent_getKeyCode(event) == AKEYCODE_BACK
++			&& AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN;
++		// Back is intercepted by the IME on some versions, which would leave the
++		// app unresponsive; don't pre-dispatch it while the keyboard is shown.
+ 		if(!(appPlatform.isKeyboardVisible() && isBackButtonDown)) {
+ 			if (AInputQueue_preDispatchEvent(app->inputQueue, event)) {
+-				return;
++				continue;
+ 			}
+ 		}
+ 		int32_t handled = 0;
+ 		if (app->onInputEvent != NULL) handled = app->onInputEvent(app, event);
+ 		AInputQueue_finishEvent(app->inputQueue, event, handled);
+-	} else {
+-		LOGE("Failure reading next input event: %s\n", strerror(errno));
+ 	}
+ }
+ 
+@@ -105,85 +137,114 @@
+ {
+     struct ENGINE engine;
+ 
+-    // Make sure glue isn't stripped.
+-    app_dummy();
+-
+     memset( (void*)&engine, 0, sizeof(engine) );
++    engine.display = EGL_NO_DISPLAY;
++    engine.surface = EGL_NO_SURFACE;
++    engine.context = EGL_NO_CONTEXT;
+     state->userData     = (void*)&engine;
+     state->onAppCmd     = engine_handle_cmd;
+     state->onInputEvent = engine_handle_input;
+-    state->destroyRequested = 0;
+ 
+-    pthread_mutex_lock(&g_activityMutex);
+-    appPlatform.instance = g_pActivity;
+-    pthread_mutex_unlock(&g_activityMutex);
++    // Attach this thread to the VM once for its whole lifetime. All JNI calls
++    // into the activity happen on this thread; JVMAttacher sees the existing
++    // attachment and won't attach/detach on every call.
++    JNIEnv* env = NULL;
++    state->activity->vm->AttachCurrentThread(&env, NULL);
+ 
++    appPlatform._nativeActivity = state->activity;
++    appPlatform.instance = state->activity->clazz;
+     appPlatform.initConsts();
+ 
+-    //LOGI("socket-stuff\n");
+-    //socketDesc = initSocket(1999);
+-
+     App* app = new MAIN_CLASS();
+ 
+     engine.userApp      = app;
+     engine.app          = state;
+     engine.is_inited    = false;
++    engine.app_inited   = false;
+     engine.appContext.doRender = true;
+     engine.appContext.platform = &appPlatform;
+ 
+-    setupExternalPath(state, (MAIN_CLASS*)app);
++    setupExternalPath(env, state->activity->clazz, (MAIN_CLASS*)app);
+ 
+     if( state->savedState != NULL )
+     {
+         // We are starting with a previous saved state; restore from it.
+-       app->loadState(state->savedState, state->savedStateSize);
++       app->loadState(state->savedState, (int)state->savedStateSize);
+     }
+ 
+-    bool inited = false;
+     bool teardownPhase = false;
+-	appPlatform._nativeActivity = state->activity;
++
+     // our 'main loop'
+     while( 1 )
+     {
+-        // Read all pending events.
++        // Read all pending events. (ALooper_pollAll is removed from current
++        // NDK headers; pollOnce + handling POLL_CALLBACK is the replacement.)
+         int ident;
+         int events;
+         struct android_poll_source* source;
+-		
+-        while( (ident = ALooper_pollAll( 0, NULL, &events, (void**)&source) ) >= 0 )
+-        {
+-            // Process this event.
+-            // This will call the function pointer android_app::onInputEvent() which in our case is
+-            // engine_handle_input()
++
++        for (;;) {
++            source = NULL;
++            ident = ALooper_pollOnce( 0, NULL, &events, (void**)&source );
++            if (ident == ALOOPER_POLL_CALLBACK)
++                continue;
++            if (ident < 0)
++                break;
++
+             if( source != NULL ) {
+-                if(source->id == 2) {
++                if(source->id == LOOPER_ID_INPUT) {
+ 					// Back button is intercepted by the ime on android 4.1/4.2 resulting in the application stopping to respond.
+ 					internal_process_input( state, source );
+ 				} else {
+ 					source->process( state, source );
+ 				}
+             }
++        }
++
++        // Check if we are exiting.
++        if( state->destroyRequested )
++        {
++            if (engine.app_inited && engine.surface != EGL_NO_SURFACE)
++                app->onAppSuspended();
++            delete app;
++            engine_term_display( &engine );
++            appPlatform.instance = 0;
++            state->activity->vm->DetachCurrentThread();
++            return;
++        }
+ 
++        if (!engine.app_inited && engine.is_inited && engine.surface != EGL_NO_SURFACE) {
++            app->init(engine.appContext);
++            engine.app_inited = true;
++            app->setSize(engine.width, engine.height);
+         }
+-         // Check if we are exiting.
+-         if( state->destroyRequested )
+-         {
+-             //engine_term_display( &engine );
+-             delete app;
+-             return;
+-         }
+-
+-		 if (!inited && engine.is_inited) {
+-			 app->init(engine.appContext);
+-			 app->setSize(engine.width, engine.height);
+-			 inited = true;
+-		 }
+ 
+-        if (inited && engine.is_inited && engine.has_focus) {
++        if (engine.app_inited) {
++            engine_apply_safe_area(&engine);
++            engine_check_resize(&engine);
++
++            // Keep touch coordinates in safe-area space (see Minecraft::setSize)
++            Minecraft* mc = (Minecraft*)(MAIN_CLASS*)app;
++            g_inputOffsetX = mc->safeLeft;
++            g_inputOffsetY = mc->safeTop;
++
++            // Back presses from OnBackInvokedCallback (Android 13+)
++            int backs = g_pendingBackPresses.exchange(0);
++            for (; backs > 0; --backs) {
++                const double now = monotonicMs();
++                if (now - g_lastKeyBackMs < BackDedupeMs)
++                    continue; // same press already arrived as KEYCODE_BACK
++                g_lastCallbackBackMs = now;
++                app->handleBack(true);
++                app->handleBack(false);
++            }
++        }
++
++        if (engine.app_inited && engine.has_focus && engine.surface != EGL_NO_SURFACE) {
+             app->update();
+         } else {
+             sleepMs(50);
+-        }    
++        }
+ 
+         if (!teardownPhase && app->wantToQuit()) {
+             teardownPhase = true;
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/main_android.h /home/claude/src/handheld/src/main_android.h
+--- r/handheld/src/main_android.h	2026-12-07 20:49:04.000000000 +0000
++++ /home/claude/src/handheld/src/main_android.h	2026-12-07 22:37:25.752740921 +0000
+@@ -2,21 +2,29 @@
+ #error "Error: MAIN_CLASS must have been defined to your main class (e.g. #define MAIN_CLASS MyApp)"
+ #endif
+ 
++//
++// Android NativeActivity glue: EGL setup, input translation and app commands.
++//
++// Modernised for current Android (API 21 .. 36+):
++//  - 64-bit clean, builds with current NDK / clang / libc++
++//  - surface size is tracked every frame (multi-window, foldables, rotation)
++//  - GUI/touch coordinates are relative to the safe area (display cutout,
++//    rounded corners, visible system bars); see setSafeAreaInsets()
++//
++
+ #include <jni.h>
+ #include <math.h>
+ #include <errno.h>
++#include <time.h>
++#include <atomic>
+ 
+ #include <EGL/egl.h>
+ #include <GLES/gl.h>
+ 
+ #include <android/log.h>
++#include <android/looper.h>
+ #include <android_native_app_glue.h>
+ 
+-#include <sys/socket.h>
+-#include <sys/types.h>
+-#include <netdb.h>
+-#include <arpa/inet.h>
+-
+ #define TAG "MAIN_CLASS"
+ 
+ #include "platform/log.h"
+@@ -27,8 +35,6 @@
+ 
+ #include "EglConfigPrinter.h"
+ 
+-const int BroadcastPort = 9991;
+-
+ /**
+  * Shared state for our app.
+  */
+@@ -44,11 +50,39 @@
+     int         height;
+     int         has_focus;
+     App*        userApp;
+-    bool is_inited;
+-    //bool init_gl;
++    bool        is_inited;      // EGL has been initialised at least once
++    bool        app_inited;     // userApp->init() has been called
+     struct AppContext  appContext;
+ };
+ 
++//
++// Safe-area insets (pixels), written from the Java UI thread via JNI and
++// consumed on the native game thread.
++//
++static std::atomic<int> g_safeInsets[4];        // left, top, right, bottom
++static std::atomic<bool> g_safeInsetsDirty(false);
++// Back presses delivered through OnBackInvokedCallback (Android 13+)
++static std::atomic<int> g_pendingBackPresses(0);
++
++// Back can reach us two ways on Android 13+: OnBackInvokedCallback (Java) and,
++// on some devices/keyboards, KEYCODE_BACK through the input queue. Treat
++// presses from the two sources that arrive close together as one.
++static const double BackDedupeMs = 350.0;
++static double g_lastKeyBackMs = -1e9;       // last KEYCODE_BACK release we handled
++static double g_lastCallbackBackMs = -1e9;  // last OnBackInvokedCallback we handled
++static bool   g_swallowBackUp = false;
++
++static double monotonicMs() {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
++}
++
++// Offset subtracted from every pointer coordinate so that the game sees
++// coordinates relative to the safe area. Only touched on the game thread.
++static int g_inputOffsetX = 0;
++static int g_inputOffsetY = 0;
++
+ /**
+  * Initialize an EGL context for the current display.
+  */
+@@ -57,83 +91,76 @@
+ engine_init_display( struct ENGINE* engine )
+ {
+     LOGI("1) Initing display. Get display\n");
+-    // initialize OpenGL ES 2.0 and EGL
+-    const EGLint attribs[] = \
++    // OpenGL ES 1.x (the renderer is fixed-function)
++    const EGLint attribs[] =
+     {
+             EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+-            //EGL_BUFFER_SIZE, 32,
+-            //EGL_BLUE_SIZE, 5,
+-            //EGL_GREEN_SIZE, 6,
+-            //EGL_RED_SIZE, 5,
+-            ///EGL_ALPHA_SIZE, 8,
+-            //0x3098, 1,
+-            //EGL_TRANSPARENT_TYPE, EGL_TRANSPARENT_RGB,
+-            //EGL_ALPHA_SIZE, 8,//5,
+-            EGL_DEPTH_SIZE, 16, //8
+-            //EGL_STENCIL_SIZE, 8,
+-            //EGL_DEPTH_SIZE, 16,
+-            //EGL_CONFIG_CAVEAT,   EGL_NONE,
++            EGL_RED_SIZE, 5,
++            EGL_GREEN_SIZE, 6,
++            EGL_BLUE_SIZE, 5,
++            EGL_DEPTH_SIZE, 16,
+             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES_BIT,
+             EGL_NONE
+     };
+ 
+-    EGLint w, h, format;
+-    EGLint numConfigs;
+-    EGLConfig config;
+-    EGLSurface surface;
+-    EGLContext context;
++    EGLint w = 0, h = 0, format = 0;
++    EGLint numConfigs = 0;
++    EGLConfig config = 0;
++    EGLSurface surface = EGL_NO_SURFACE;
++    EGLContext context = EGL_NO_CONTEXT;
+ 
+     EGLDisplay display = eglGetDisplay( EGL_DEFAULT_DISPLAY );
++    if( display == EGL_NO_DISPLAY )
++    {
++        LOGE( "!!! NO DISPLAY !!! eglGetDisplay" );
++        return -1;
++    }
+ 
+     LOGI("2) Initialize egl\n");
+-
+-    if( display == NULL )
+-    {
+-        LOGW( "!!! NO DISPLAY !!! eglGetDisplay" );
++    if (!eglInitialize( display, 0, 0 )) {
++        LOGE("eglInitialize failed: 0x%x", eglGetError());
++        return -1;
+     }
+ 
+-    eglInitialize( display, 0, 0 );
+-    //EGLConfigPrinter::printAllConfigs(display);
+     LOGI("3) Choose config\n");
+-
+-    /* Here, the application chooses the configuration it desires. In this
+-     * sample, we have a very simplified selection process, where we pick
+-     * the first EGLConfig that matches our criteria */
+-    eglChooseConfig( display, attribs, &config, 1, &numConfigs );
+-    LOGI("4) Get config attributes\n");
+-
+-    /* EGL_NATIVE_VISUAL_ID is an attribute of the EGLConfig that is
+-     * guaranteed to be accepted by ANativeWindow_setBuffersGeometry().
+-     * As soon as we picked a EGLConfig, we can safely reconfigure the
+-     * ANativeWindow buffers to match, using EGL_NATIVE_VISUAL_ID. */
+-    eglGetConfigAttrib( display, config, EGL_NATIVE_VISUAL_ID, &format );
+-    LOGI("5) Choose config, set window geometry\n");
+-
+-    ANativeWindow_setBuffersGeometry( engine->app->window, 0, 0, format );
+-
+     eglChooseConfig( display, attribs, NULL, 0, &numConfigs );
++    if (numConfigs <= 0) {
++        LOGE("No matching EGL config");
++        return -1;
++    }
+ 
+-        EGLConfig* configs = new EGLConfig[numConfigs];
+-        eglChooseConfig(display, attribs, configs, numConfigs, &numConfigs);
++    EGLConfig* configs = new EGLConfig[numConfigs];
++    eglChooseConfig(display, attribs, configs, numConfigs, &numConfigs);
+ 
+-        for (int i = 0; i < numConfigs; ++i) {
+-            EGLSurface surf = eglCreateWindowSurface( display, configs[i], engine->app->window, NULL );
+-            if (surf != EGL_NO_SURFACE) {
+-                config = configs[i];
+-                surface = surf;
+-                break;
+-            }
++    for (int i = 0; i < numConfigs; ++i) {
++        EGLint cfgFormat = 0;
++        eglGetConfigAttrib( display, configs[i], EGL_NATIVE_VISUAL_ID, &cfgFormat );
++        ANativeWindow_setBuffersGeometry( engine->app->window, 0, 0, cfgFormat );
++
++        EGLSurface surf = eglCreateWindowSurface( display, configs[i], engine->app->window, NULL );
++        if (surf != EGL_NO_SURFACE) {
++            config = configs[i];
++            surface = surf;
++            format = cfgFormat;
++            break;
+         }
++    }
++    delete[] configs;
+ 
+-        delete[] configs;
+-
+-
+-    //surface = eglCreateWindowSurface( display, config, engine->app->window, NULL );
+-    LOGI("6) Creating context\n");
++    if (surface == EGL_NO_SURFACE) {
++        LOGE("Unable to create an EGL window surface: 0x%x", eglGetError());
++        return -1;
++    }
+ 
++    LOGI("6) Creating context (visual %d)\n", format);
+     context = eglCreateContext( display, config, NULL, NULL );
+-    LOGI("7) Make current\n");
++    if (context == EGL_NO_CONTEXT) {
++        LOGE("eglCreateContext failed: 0x%x", eglGetError());
++        eglDestroySurface(display, surface);
++        return -1;
++    }
+ 
++    LOGI("7) Make current\n");
+     if( eglMakeCurrent( display, surface, surface, context ) == EGL_FALSE )
+     {
+         LOGW("Unable to eglMakeCurrent");
+@@ -144,34 +171,30 @@
+     eglQuerySurface( display, surface, EGL_WIDTH, &w );
+     eglQuerySurface( display, surface, EGL_HEIGHT, &h );
+ 
+-	if (w < h) {
+-		int tmp = w;
+-		w = h;
+-		h = tmp;
+-	}
++    // NOTE: the old code swapped w/h when the surface was portrait. That
++    // stretched the image whenever the window was genuinely portrait (split
++    // screen, desktop windows, large screens). Use the real size instead.
+ 
+     engine->display = engine->appContext.display = display;
+     engine->context = engine->appContext.context = context;
+     engine->surface = engine->appContext.surface = surface;
+     engine->width   = w;
+     engine->height  = h;
+-    //Minecraft::width = w;
+-    //Minecraft::height = h;
+-    LOGI("9) Set-up viewport\n");
++    LOGI("9) Set-up viewport %d x %d\n", w, h);
+ 
+-    // Initialize GL state.
+     glViewport( 0, 0, w, h );
+     LOGI("X) Graphics set-up finished!\n");
+ 
+-    // Don't need to reload graphics first time
+-    if (engine->is_inited) {
++    // Sync to every display refresh. (Was 2, i.e. 30 fps on a 60 Hz panel.)
++    eglSwapInterval(display, 1);
++
++    // Graphics are lost on surface re-creation; reload them
++    if (engine->app_inited) {
+         engine->userApp->onGraphicsReset(engine->appContext);
+         engine->userApp->setSize(w, h);
+     }
+ 
+-	eglSwapInterval(eglGetCurrentDisplay(), 2);
+     engine->is_inited = true;
+-
+     return 0;
+ }
+ 
+@@ -182,8 +205,6 @@
+ void
+ engine_term_display( struct ENGINE* engine )
+ {
+-    //LOGI( "engine_term_display" );
+-
+     if( engine->display != EGL_NO_DISPLAY )
+     {
+         eglMakeCurrent( engine->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT );
+@@ -201,59 +222,81 @@
+         eglTerminate( engine->display );
+     }
+ 
+-    engine->display = EGL_NO_DISPLAY;
+-    engine->context = EGL_NO_CONTEXT;
+-    engine->surface = EGL_NO_SURFACE;
++    engine->display = engine->appContext.display = EGL_NO_DISPLAY;
++    engine->context = engine->appContext.context = EGL_NO_CONTEXT;
++    engine->surface = engine->appContext.surface = EGL_NO_SURFACE;
+ }
+ 
+-static int socketDesc;
+-
+-static int broadcastData(int port, void* msg, int msgLen)
++/**
++ * The window can change size without being re-created (multi-window, freeform
++ * windows, foldables, rotation on large screens). Poll the EGL surface size
++ * and forward changes to the game.
++ */
++static void engine_check_resize( struct ENGINE* engine )
+ {
+-    struct sockaddr_in broadcastAddr;
++    if (engine->surface == EGL_NO_SURFACE)
++        return;
+ 
+-    broadcastAddr.sin_family      = AF_INET;
+-    broadcastAddr.sin_port        = htons(port);
+-    broadcastAddr.sin_addr.s_addr = inet_addr("192.168.0.255");
+-
+-    return sendto(socketDesc, msg, msgLen, 0, (struct sockaddr*)&broadcastAddr, sizeof(broadcastAddr));
++    EGLint w = 0, h = 0;
++    eglQuerySurface( engine->display, engine->surface, EGL_WIDTH, &w );
++    eglQuerySurface( engine->display, engine->surface, EGL_HEIGHT, &h );
++    if (w <= 0 || h <= 0)
++        return;
++
++    if (w != engine->width || h != engine->height) {
++        LOGI("Surface resized: %d x %d -> %d x %d\n", engine->width, engine->height, w, h);
++        engine->width = w;
++        engine->height = h;
++        glViewport(0, 0, w, h);
++        if (engine->app_inited)
++            engine->userApp->setSize(w, h);
++    }
+ }
+ 
+-static void mouseDown(int buttonId, int x, int y) {
+-    int msg[] = {buttonId, 0, x, y};
+-    //broadcastData(BroadcastPort, msg, sizeof(msg));
+-
+-    Mouse::feed(buttonId, 1, x, y);
+-}
++/**
++ * Apply safe-area insets reported by the Java side (if they changed).
++ */
++static void engine_apply_safe_area( struct ENGINE* engine )
++{
++    if (!g_safeInsetsDirty.exchange(false))
++        return;
+ 
+-static void mouseUp(int buttonId, int x, int y) {
+-    int msg[] = {buttonId, 0, x, y};
+-    //broadcastData(BroadcastPort, msg, sizeof(msg));
++    const int l = g_safeInsets[0].load();
++    const int t = g_safeInsets[1].load();
++    const int r = g_safeInsets[2].load();
++    const int b = g_safeInsets[3].load();
++    LOGI("Safe area insets: l=%d t=%d r=%d b=%d\n", l, t, r, b);
+ 
+-    Mouse::feed(buttonId, 0, x, y);
++    if (engine->app_inited) {
++        engine->userApp->setSafeAreaInsets(l, t, r, b);
++    } else {
++        // Re-flag so they get applied right after init
++        g_safeInsetsDirty = true;
++    }
+ }
+ 
+-static void mouseMove(int x, int y) {
+-    int msg[] = {0, 0, x, y};
+-    //broadcastData(BroadcastPort, msg, sizeof(msg));
++//
++// Mouse / touch feeding. Coordinates are translated into safe-area space.
++//
++static inline short toInputX(float x) { return (short)((int)x - g_inputOffsetX); }
++static inline short toInputY(float y) { return (short)((int)y - g_inputOffsetY); }
+ 
+-    Mouse::feed(0, 0, x, y);
++static void mouseDown(int buttonId, float x, float y) {
++    Mouse::feed(buttonId, 1, toInputX(x), toInputY(y));
+ }
+ 
+-static void pointerDown(int pointerId, int x, int y) {
+-    Multitouch::feed(1, 1, x, y, pointerId);
++static void mouseUp(int buttonId, float x, float y) {
++    Mouse::feed(buttonId, 0, toInputX(x), toInputY(y));
+ }
+-static void pointerUp(int pointerId, int x, int y) {
+-    Multitouch::feed(1, 0, x, y, pointerId);
+-}
+-static void pointerMove(int pointerId, int x, int y) {
+-    Multitouch::feed(0, 0, x, y, pointerId);
++
++static void mouseMove(float x, float y) {
++    Mouse::feed(0, 0, toInputX(x), toInputY(y));
+ }
+ 
+-__inline static const float padXtoSigned(int x) {
++__inline static float padXtoSigned(int x) {
+     return (x - 483.0f) * 0.002070393374741201f;
+ }
+-__inline static const float padYtoSigned(int y) {
++__inline static float padYtoSigned(int y) {
+     return (y - 180.0f) * 0.005555555555555556f;
+ }
+ 
+@@ -267,15 +310,13 @@
+     Controller::feed(1, Controller::STATE_RELEASE, padXtoSigned(x), padYtoSigned(y));
+ }
+ 
+-static int isTouchpadTouched = 0;
+-
++// Non-touchscreen input (Xperia Play touchpad, mouse-only devices)
+ static
+ int32_t
+ handle_xperia_input( struct android_app* app, AInputEvent* event )
+ {
+     if( AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION )
+     {
+-        struct ENGINE* engine = (struct ENGINE*)app->userData;
+         int nPointerCount   = AMotionEvent_getPointerCount( event );
+         int nSourceId       = AInputEvent_getSource( event );
+         int nAction     = AMOTION_EVENT_ACTION_MASK & AMotionEvent_getAction( event );
+@@ -284,82 +325,42 @@
+ 
+         for( n = 0 ; n < nPointerCount ; ++n )
+         {
+-            int nPointerId  = AMotionEvent_getPointerId( event, n );
+-
+             // We don't care about secondary pointers right now
+             if( !isTrackpad ) {
+                 if (nAction == AMOTION_EVENT_ACTION_POINTER_DOWN || nAction == AMOTION_EVENT_ACTION_POINTER_UP )
+                     continue;
+             }
+ 
+-            int x = AMotionEvent_getX( event, n );
+-            int y = AMotionEvent_getY( event, n );
++            float fx = AMotionEvent_getX( event, n );
++            float fy = AMotionEvent_getY( event, n );
++            int x = (int)fx;
++            int y = (int)fy;
+ 
+             if( nAction == AMOTION_EVENT_ACTION_DOWN || nAction == AMOTION_EVENT_ACTION_POINTER_DOWN ) {
+-                //LOGI("action down %d\n", isTrackpad);
+-                if (isTrackpad) {
+-                    trackpadPress(x, y);
+-                } else {
+-                    mouseDown(1, x, y);
+-                    //LOGI("mouse-pointer down");
+-                }
++                if (isTrackpad) trackpadPress(x, y);
++                else            mouseDown(1, fx, fy);
+             }
+-            else if( nAction == AMOTION_EVENT_ACTION_UP || nAction == AMOTION_EVENT_ACTION_POINTER_UP /*|| nAction == AMOTION_EVENT_ACTION_CANCEL*/ ) {
+-                //LOGI("action up %d\n", isTrackpad);
+-                if (isTrackpad) {
+-                    //LOGI("trackpad-up\n");
+-                    trackpadRelease(x, y);
+-                }
+-                else {
+-                    //LOGI("mouse-pointer up\n");
+-                    mouseUp(1, x, y);
+-                }
++            else if( nAction == AMOTION_EVENT_ACTION_UP || nAction == AMOTION_EVENT_ACTION_POINTER_UP ) {
++                if (isTrackpad) trackpadRelease(x, y);
++                else            mouseUp(1, fx, fy);
+             } else if (nAction == AMOTION_EVENT_ACTION_MOVE ) {
+-                if (isTrackpad)
+-                    trackpadMove(x, y);
+-                else
+-                    mouseMove(x, y);
++                if (isTrackpad) trackpadMove(x, y);
++                else            mouseMove(fx, fy);
+             }
+         }
+         return 1;
+     }
++    return 0;
+ }
++
+ static int convertAndroidKeyCodeToWindowsKeyCode(int keyCode) {
+ 	switch(keyCode) {
+-        /*
+-	case 29: return Keyboard::KEY_A;
+-		case 30: return Keyboard::KEY_B;
+-		case 31: return Keyboard::KEY_C;
+-		case 32: return Keyboard::KEY_D;
+-		case 33: return Keyboard::KEY_E;
+-		case 34: return Keyboard::KEY_F;
+-		case 35: return Keyboard::KEY_G;
+-		case 36: return Keyboard::KEY_H;
+-		case 37: return Keyboard::KEY_I;
+-		case 38: return Keyboard::KEY_J;
+-		case 39: return Keyboard::KEY_K;
+-		case 40: return Keyboard::KEY_L;
+-		case 41: return Keyboard::KEY_M;
+-		case 42: return Keyboard::KEY_N;
+-		case 43: return Keyboard::KEY_O;
+-		case 44: return Keyboard::KEY_P;
+-		case 45: return Keyboard::KEY_Q;
+-		case 46: return Keyboard::KEY_R;
+-		case 47: return Keyboard::KEY_S;
+-		case 48: return Keyboard::KEY_T;
+-		case 49: return Keyboard::KEY_U;
+-		case 50: return Keyboard::KEY_V;
+-		case 51: return Keyboard::KEY_W;
+-		case 52: return Keyboard::KEY_X;
+-		case 53: return Keyboard::KEY_Y;
+-		case 54: return Keyboard::KEY_Z;
+-		*/
+-		case 67: return Keyboard::KEY_BACKSPACE;
+-		case 66: return Keyboard::KEY_RETURN;
+-//		case 62: return Keyboard::KEY_SPACE;
++		case AKEYCODE_DEL:   return Keyboard::KEY_BACKSPACE;
++		case AKEYCODE_ENTER: return Keyboard::KEY_RETURN;
+ 		default: return 0;
+ 	}
+ }
++
+ static
+ int32_t
+ handle_keyboard_input( struct android_app* app, AInputEvent* event )
+@@ -369,48 +370,49 @@
+        struct ENGINE* engine = (struct ENGINE*)app->userData;
+        bool isDown = AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN;
+        int keyCode = AKeyEvent_getKeyCode(event);
+-	   int metaState = AKeyEvent_getMetaState(event);
+-	   int deviceId = AInputEvent_getDeviceId(event);
+-       bool pressedBack = (keyCode == 4) && ((AKeyEvent_getMetaState(event) & AMETA_ALT_ON) == 0);
++       int metaState = AKeyEvent_getMetaState(event);
++       int deviceId = AInputEvent_getDeviceId(event);
++       bool pressedBack = (keyCode == AKEYCODE_BACK) && ((metaState & AMETA_ALT_ON) == 0);
+        bool isRepeat = AKeyEvent_getRepeatCount(event) > 0;
+        if (!isRepeat){
+-           //int scanCode = AKeyEvent_getScanCode(event);
+-           //LOGI("key-%s : %d", isDown?"key-down":"key-up", keyCode);
+-           //LOGI("getId: %d\n", AInputEvent_getDeviceId(event));
+-           //LOGI("flags: %d\n", AKeyEvent_getFlags(event));
+-           //LOGI("scancode: %d\n", AKeyEvent_getScanCode(event));
+-
+-           //unsigned char msg[2] = {(unsigned char)(keyCode), (unsigned char)(isDown)};
+-           //broadcastData(BroadcastPort, msg, 2);
+-		   LOGW("New keycode: %d", keyCode);
+ 		   if (!pressedBack) {
+-
+                int key = convertAndroidKeyCodeToWindowsKeyCode(keyCode);
+                if (key == 0) key = keyCode;
+ 			   Keyboard::feed(key, isDown);
+ 			   if(isDown) {
+-				   int uniChar = ((struct ENGINE*)app->userData)->appContext.platform->getKeyFromKeyCode(keyCode, metaState, deviceId);
+-				   char charI = (char)uniChar;
+-				   LOGW("Unichar: %d", uniChar);
+-				   if(charI > 31) {
+-					   LOGW("New Char %c[%d]", charI, uniChar);
+-					   Keyboard::feedText((char)charI);
++				   int uniChar = engine->appContext.platform->getKeyFromKeyCode(keyCode, metaState, deviceId);
++				   if(uniChar > 31 && uniChar < 127) {
++					   Keyboard::feedText((char)uniChar);
+ 				   }
+ 			   }
+ 		   }
+        }
+        if (pressedBack)
+        {
+-           if (!isRepeat && !engine->userApp->handleBack(isDown))
++           if (!engine->app_inited)
++               return 1;
++           if (isRepeat)
++               return 1;
++           // Already handled through OnBackInvokedCallback?
++           if (isDown && monotonicMs() - g_lastCallbackBackMs < BackDedupeMs) {
++               g_swallowBackUp = true;
++               return 1;
++           }
++           if (!isDown && g_swallowBackUp) {
++               g_swallowBackUp = false;
++               return 1;
++           }
++           if (!isDown)
++               g_lastKeyBackMs = monotonicMs();
++           if (!engine->userApp->handleBack(isDown))
+            {
+-               //LOGI("Returning 0 from engine_handle_input\n");
+                return 0;
+            }
+            return 1;
+        }
+ 
+-       bool volumeButton = (keyCode == 24) || (keyCode == 25);
+-       bool handled = !pressedBack && !volumeButton;
++       bool volumeButton = (keyCode == AKEYCODE_VOLUME_UP) || (keyCode == AKEYCODE_VOLUME_DOWN) || (keyCode == AKEYCODE_VOLUME_MUTE);
++       bool handled = !volumeButton;
+        return handled;
+     }
+ 
+@@ -428,40 +430,50 @@
+ 	if (nSourceId == AINPUT_SOURCE_TOUCHPAD)
+ 		return 0;
+ 
+-    struct ENGINE* engine = (struct ENGINE*)app->userData;
+-
+     int fullAction  = AMotionEvent_getAction( event );
+     int nAction     = AMOTION_EVENT_ACTION_MASK & fullAction;
+     int pointerIndex = (fullAction & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+     int pointerId = AMotionEvent_getPointerId(event, pointerIndex);
+-    int x = (int)AMotionEvent_getX(event, pointerIndex);
+-    int y = (int)AMotionEvent_getY(event, pointerIndex);
+-
+-	//LOGI("xy:\t%d, %d\n", x, y);
++    float x = AMotionEvent_getX(event, pointerIndex);
++    float y = AMotionEvent_getY(event, pointerIndex);
+ 
+     switch (nAction) {
+         case AMOTION_EVENT_ACTION_POINTER_DOWN:
+         case AMOTION_EVENT_ACTION_DOWN:
+             mouseDown(1, x, y);
+-            Multitouch::feed(1, 1, x, y, pointerId);
++            Multitouch::feed(1, 1, toInputX(x), toInputY(y), (char)pointerId);
+             break;
+         case AMOTION_EVENT_ACTION_POINTER_UP:
+         case AMOTION_EVENT_ACTION_UP:
+             mouseUp(1, x, y);
+-            Multitouch::feed(1, 0, x, y, pointerId);
++            Multitouch::feed(1, 0, toInputX(x), toInputY(y), (char)pointerId);
++            break;
++        case AMOTION_EVENT_ACTION_CANCEL: {
++            // Gesture navigation / system took over the touch stream:
++            // release every pointer so nothing stays "held down".
++            int pcount = AMotionEvent_getPointerCount(event);
++            for (int i = 0; i < pcount; ++i) {
++                int pp = AMotionEvent_getPointerId(event, i);
++                float xx = AMotionEvent_getX(event, i);
++                float yy = AMotionEvent_getY(event, i);
++                Multitouch::feed(1, 0, toInputX(xx), toInputY(yy), (char)pp);
++            }
++            mouseUp(1, x, y);
+             break;
+-        case AMOTION_EVENT_ACTION_MOVE:
++        }
++        case AMOTION_EVENT_ACTION_MOVE: {
+     		int pcount = AMotionEvent_getPointerCount(event);
+     		for (int i = 0; i < pcount; ++i) {
+-    			int pp = AMotionEvent_getPointerId(event, i); // @attn wtf?
++    			int pp = AMotionEvent_getPointerId(event, i);
+     			float xx = AMotionEvent_getX(event, i);
+     			float yy = AMotionEvent_getY(event, i);
+-        		//	System.err.println("   " + p + " @ " + x + ", " + y);
+-                //LOGI("> %.2f, %.2f\n", xx, yy);
+                 mouseMove(xx, yy);
+-                Multitouch::feed(0, 0, xx, yy, pp);
++                Multitouch::feed(0, 0, toInputX(xx), toInputY(yy), (char)pp);
+     		}
+             break;
++        }
++        default:
++            break;
+     }
+     return 0;
+ }
+@@ -476,12 +488,11 @@
+     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY)
+         return handle_keyboard_input(app, event);
+ 
+-    const bool isTouchscreen = ((struct ENGINE*)app->userData)->appContext.platform->supportsTouchscreen();;
++    const bool isTouchscreen = ((struct ENGINE*)app->userData)->appContext.platform->supportsTouchscreen();
+     if (isTouchscreen) {
+         return handle_touch_input(app, event);
+     } else {
+-        // We only have xperia by now, but in the best of worlds
+-        // one function will feed all controllers
++        // Xperia Play touchpad / devices without a touch screen
+         return handle_xperia_input(app, event);
+     }
+ }
+@@ -498,88 +509,50 @@
+     {
+         case APP_CMD_SAVE_STATE:
+         {
+-            //LOGI("save-state\n");
+-            // The system has asked us to save our current state.  Do so if needed
+-            
+-            // query first
+             void* savedState = 0;
+             int savedStateSize = 0;
+-            engine->userApp->saveState(&savedState, &savedStateSize);
+-
+-            // Seems OK - save
++            if (engine->app_inited)
++                engine->userApp->saveState(&savedState, &savedStateSize);
+             if (savedStateSize > 0) {
+                 app->savedState = savedState;
+-                app->savedStateSize = savedStateSize;
++                app->savedStateSize = (size_t)savedStateSize;
+             }
+         }
+         break;
+ 
+         case APP_CMD_INIT_WINDOW:
+-            //LOGI("init-window\n");
+-            // The window is being shown, get it ready.
+             if( engine->app->window != NULL )
+-            {
+                 engine_init_display( engine );
+-                //engine->has_focus = 1;
+-               // LOGI("has-inited-display\n");
+-                //ANativeWindow_setBuffersGeometry(engine->app->window, engine->width, engine->height, 1);
+-            }
+             break;
+ 
+         case APP_CMD_TERM_WINDOW:
+-            //LOGI("term-window\n");
+-            // The window is being hidden or closed, clean it up.
+             engine_term_display( engine );
+             break;
+ 
+-        case APP_CMD_GAINED_FOCUS:
+-            //LOGI("gained-focus\n");
+-            //engine->has_focus = 1;
++        case APP_CMD_WINDOW_RESIZED:
++        case APP_CMD_CONFIG_CHANGED:
++        case APP_CMD_CONTENT_RECT_CHANGED:
++            engine_check_resize( engine );
+             break;
+ 
++        case APP_CMD_GAINED_FOCUS:
+         case APP_CMD_LOST_FOCUS:
+-            //engine->has_focus = 0;
+-            //engine_draw_frame( engine );
+             break;
+ 
+         case APP_CMD_PAUSE:
+             engine->has_focus = 0;
++            // Save now: a backgrounded app can be killed without warning.
++            if (engine->app_inited && engine->surface != EGL_NO_SURFACE)
++                engine->userApp->onAppSuspended();
+             break;
+         case APP_CMD_RESUME:
+             engine->has_focus = 1;
+             break;
+         default:
+-            //LOGI("unknown: %d\n", cmd);
+             break;
+     }
+ }
+ 
+-static int initSocket(int port)
+-{
+-    int s = socket(PF_INET, SOCK_DGRAM, 0);
+-
+-    struct addrinfo hints;
+-    struct addrinfo *res;
+-
+-    memset(&hints, 0, sizeof(hints));
+-    hints.ai_family = AF_INET;
+-    hints.ai_socktype = SOCK_DGRAM;
+-    hints.ai_flags = AI_PASSIVE;
+-
+-    getaddrinfo("192.168.0.110", "1999", &hints, &res); // ...
+-
+-    int b = bind(s, res->ai_addr, res->ai_addrlen);
+-
+-    int broadcast = 1;
+-    if (setsockopt(s, SOL_SOCKET, SO_BROADCAST, &broadcast,
+-        sizeof(broadcast)) == -1) {
+-        perror("setsockopt (SO_BROADCAST)");
+-        return 0;
+-    }
+-
+-    return s;
+-}
+-
+ /**
+  * This is the main entry point of a native application that is using
+  * android_native_app_glue.  It runs in its own thread, with its own
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/network/packet/SetTimePacket.h /home/claude/src/handheld/src/network/packet/SetTimePacket.h
+--- r/handheld/src/network/packet/SetTimePacket.h	2026-12-07 20:49:09.000000000 +0000
++++ /home/claude/src/handheld/src/network/packet/SetTimePacket.h	2026-12-07 22:20:26.028429264 +0000
+@@ -11,7 +11,7 @@
+     }
+ 
+     SetTimePacket(long time)
+-	:	time(time)
++	:	time((int32_t)time)
+ 	{}
+ 
+ 	void write(RakNet::BitStream* bitStream)
+@@ -30,7 +30,7 @@
+ 		callback->handle(source, (SetTimePacket*)this);
+ 	}
+ 	
+-	long time;
++	int32_t time; // 32-bit on the wire (protocol defined on 32-bit ARM)
+ };
+ 
+ #endif /*NET_MINECRAFT_NETWORK_PACKET__SetTimePacket_H__*/
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/network/packet/StartGamePacket.h /home/claude/src/handheld/src/network/packet/StartGamePacket.h
+--- r/handheld/src/network/packet/StartGamePacket.h	2026-12-07 20:49:09.000000000 +0000
++++ /home/claude/src/handheld/src/network/packet/StartGamePacket.h	2026-12-07 22:20:26.026371688 +0000
+@@ -6,7 +6,7 @@
+ class StartGamePacket : public Packet
+ {
+ public:
+-	long levelSeed;
++	int32_t levelSeed; // 32-bit on the wire (protocol defined on 32-bit ARM)
+ 	int levelGeneratorVersion;
+ 	int gameType;
+ 
+@@ -18,7 +18,7 @@
+ 	}
+ 
+ 	StartGamePacket(long seed, int levelGeneratorVersion, int gameType, int entityId, float x, float y, float z)
+-	:	levelSeed(seed),
++	:	levelSeed((int32_t)seed),
+ 		levelGeneratorVersion(levelGeneratorVersion),
+ 		gameType(gameType),
+ 		entityId(entityId),
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/raknet/FileList.cpp /home/claude/src/handheld/src/raknet/FileList.cpp
+--- r/handheld/src/raknet/FileList.cpp	2026-12-07 20:49:10.000000000 +0000
++++ /home/claude/src/handheld/src/raknet/FileList.cpp	2026-12-07 22:20:52.047255896 +0000
+@@ -4,8 +4,8 @@
+ 
+ #include <stdio.h> // RAKNET_DEBUG_PRINTF
+ #include "RakAssert.h"
+-#if defined(ANDROID)
+-#include <asm/io.h>
++#if defined(ANDROID) || defined(__ANDROID__)
++// <asm/io.h> is not part of modern NDK sysroots, and nothing from it is used here.
+ #elif defined(_WIN32) || defined(__CYGWIN__)
+ #include <io.h>
+ 
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/raknet/PacketLogger.cpp /home/claude/src/handheld/src/raknet/PacketLogger.cpp
+--- r/handheld/src/raknet/PacketLogger.cpp	2026-12-07 20:49:11.000000000 +0000
++++ /home/claude/src/handheld/src/raknet/PacketLogger.cpp	2026-12-07 22:41:57.987350050 +0000
+@@ -85,7 +85,7 @@
+ 		sprintf(str3,"%5u",reliableMessageNumber);
+ 	}
+ 
+-	sprintf(into, "%s,%s%s,%s,%s,%5u,%s,%u,%"PRINTF_64_BIT_MODIFIER"u,%s,%s,%i,%i,%i,%i,%s,"
++	sprintf(into, "%s,%s%s,%s,%s,%5u,%s,%u,%" PRINTF_64_BIT_MODIFIER "u,%s,%s,%i,%i,%i,%i,%s,"
+ 					, localtime
+ 					, prefix
+ 					, dir
+@@ -144,7 +144,7 @@
+ 	char localtime[128];
+ 	GetLocalTime(localtime);
+ 
+-	sprintf(str, "%s,Rcv,Ack,%i,,,,%"PRINTF_64_BIT_MODIFIER"u,%s,%s,,,,,,"
++	sprintf(str, "%s,Rcv,Ack,%i,,,,%" PRINTF_64_BIT_MODIFIER "u,%s,%s,,,,,,"
+ 					, localtime
+ 					, messageNumber
+ 					, (unsigned long long) time
+@@ -164,7 +164,7 @@
+ 	char localtime[128];
+ 	GetLocalTime(localtime);
+ 
+-	sprintf(str, "%s,Lcl,PBP,,,%s,%i,%"PRINTF_64_BIT_MODIFIER"u,%s,%s,,,,,,"
++	sprintf(str, "%s,Lcl,PBP,,,%s,%i,%" PRINTF_64_BIT_MODIFIER "u,%s,%s,,,,,,"
+ 					, localtime
+ 					, BaseIDTOString(data[0])
+ 					, bitsUsed
+@@ -226,7 +226,7 @@
+ 	char localtime[128];
+ 	GetLocalTime(localtime);
+ 
+-	sprintf(str, "%s,Lcl,%s,,,,,%"PRINTF_64_BIT_MODIFIER"u,%s,,,,,,,%s"
++	sprintf(str, "%s,Lcl,%s,,,,,%" PRINTF_64_BIT_MODIFIER "u,%s,,,,,,,%s"
+ 					, localtime
+ 					, type
+ 					, (unsigned long long) time
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/raknet/RakNetStatistics.cpp /home/claude/src/handheld/src/raknet/RakNetStatistics.cpp
+--- r/handheld/src/raknet/RakNetStatistics.cpp	2026-12-07 20:49:11.000000000 +0000
++++ /home/claude/src/handheld/src/raknet/RakNetStatistics.cpp	2026-12-07 22:41:57.990014799 +0000
+@@ -25,8 +25,8 @@
+ 	if (verbosityLevel==0)
+ 	{
+ 		sprintf(buffer,
+-			"Bytes per second sent     %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Bytes per second received %"PRINTF_64_BIT_MODIFIER"u\n"
++			"Bytes per second sent     %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Bytes per second received %" PRINTF_64_BIT_MODIFIER "u\n"
+ 			"Current packetloss        %.1f%%\n",
+ 			(long long unsigned int) s->valueOverLastSecond[ACTUAL_BYTES_SENT],
+ 			(long long unsigned int) s->valueOverLastSecond[ACTUAL_BYTES_RECEIVED],
+@@ -36,15 +36,15 @@
+ 	else if (verbosityLevel==1)
+ 	{
+ 		sprintf(buffer,
+-			"Actual bytes per second sent       %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Actual bytes per second received   %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Message bytes per second pushed    %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Total actual bytes sent            %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Total actual bytes received        %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Total message bytes pushed         %"PRINTF_64_BIT_MODIFIER"u\n"
++			"Actual bytes per second sent       %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Actual bytes per second received   %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Message bytes per second pushed    %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Total actual bytes sent            %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Total actual bytes received        %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Total message bytes pushed         %" PRINTF_64_BIT_MODIFIER "u\n"
+ 			"Current packetloss                 %.1f%%\n"
+ 			"Average packetloss                 %.1f%%\n"
+-			"Elapsed connection time in seconds %"PRINTF_64_BIT_MODIFIER"u\n",
++			"Elapsed connection time in seconds %" PRINTF_64_BIT_MODIFIER "u\n",
+ 			(long long unsigned int) s->valueOverLastSecond[ACTUAL_BYTES_SENT],
+ 			(long long unsigned int) s->valueOverLastSecond[ACTUAL_BYTES_RECEIVED],
+ 			(long long unsigned int) s->valueOverLastSecond[USER_MESSAGE_BYTES_PUSHED],
+@@ -60,7 +60,7 @@
+ 		{
+ 			char buff2[128];
+ 			sprintf(buff2,
+-				"Send capacity                    %"PRINTF_64_BIT_MODIFIER"u bytes per second (%.0f%%)\n",
++				"Send capacity                    %" PRINTF_64_BIT_MODIFIER "u bytes per second (%.0f%%)\n",
+ 				(long long unsigned int) s->BPSLimitByCongestionControl,
+ 				100.0f * s->valueOverLastSecond[ACTUAL_BYTES_SENT] / s->BPSLimitByCongestionControl
+ 				);
+@@ -70,7 +70,7 @@
+ 		{
+ 			char buff2[128];
+ 			sprintf(buff2,
+-				"Send limit                       %"PRINTF_64_BIT_MODIFIER"u (%.0f%%)\n",
++				"Send limit                       %" PRINTF_64_BIT_MODIFIER "u (%.0f%%)\n",
+ 				(long long unsigned int) s->BPSLimitByOutgoingBandwidthLimit,
+ 				100.0f * s->valueOverLastSecond[ACTUAL_BYTES_SENT] / s->BPSLimitByOutgoingBandwidthLimit
+ 				);
+@@ -80,27 +80,27 @@
+ 	else
+ 	{
+ 		sprintf(buffer,
+-			"Actual bytes per second sent         %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Actual bytes per second received     %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Message bytes per second sent        %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Message bytes per second resent      %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Message bytes per second pushed      %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Message bytes per second processed   %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Message bytes per second ignored     %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Total bytes sent                     %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Total bytes received                 %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Total message bytes sent             %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Total message bytes resent           %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Total message bytes pushed           %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Total message bytes received         %"PRINTF_64_BIT_MODIFIER"u\n"
+-			"Total message bytes ignored          %"PRINTF_64_BIT_MODIFIER"u\n"
++			"Actual bytes per second sent         %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Actual bytes per second received     %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Message bytes per second sent        %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Message bytes per second resent      %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Message bytes per second pushed      %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Message bytes per second processed   %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Message bytes per second ignored     %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Total bytes sent                     %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Total bytes received                 %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Total message bytes sent             %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Total message bytes resent           %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Total message bytes pushed           %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Total message bytes received         %" PRINTF_64_BIT_MODIFIER "u\n"
++			"Total message bytes ignored          %" PRINTF_64_BIT_MODIFIER "u\n"
+ 			"Messages in send buffer, by priority %i,%i,%i,%i\n"
+ 			"Bytes in send buffer, by priority    %i,%i,%i,%i\n"
+ 			"Messages in resend buffer            %i\n"
+-			"Bytes in resend buffer               %"PRINTF_64_BIT_MODIFIER"u\n"
++			"Bytes in resend buffer               %" PRINTF_64_BIT_MODIFIER "u\n"
+ 			"Current packetloss                   %.1f%%\n"
+ 			"Average packetloss                   %.1f%%\n"
+-			"Elapsed connection time in seconds   %"PRINTF_64_BIT_MODIFIER"u\n",
++			"Elapsed connection time in seconds   %" PRINTF_64_BIT_MODIFIER "u\n",
+ 			(long long unsigned int) s->valueOverLastSecond[ACTUAL_BYTES_SENT],
+ 			(long long unsigned int) s->valueOverLastSecond[ACTUAL_BYTES_RECEIVED],
+ 			(long long unsigned int) s->valueOverLastSecond[USER_MESSAGE_BYTES_SENT],
+@@ -128,7 +128,7 @@
+ 		{
+ 			char buff2[128];
+ 			sprintf(buff2,
+-				"Send capacity                    %"PRINTF_64_BIT_MODIFIER"u bytes per second (%.0f%%)\n",
++				"Send capacity                    %" PRINTF_64_BIT_MODIFIER "u bytes per second (%.0f%%)\n",
+ 				(long long unsigned int) s->BPSLimitByCongestionControl,
+ 				100.0f * s->valueOverLastSecond[ACTUAL_BYTES_SENT] / s->BPSLimitByCongestionControl
+ 				);
+@@ -138,7 +138,7 @@
+ 		{
+ 			char buff2[128];
+ 			sprintf(buff2,
+-				"Send limit                       %"PRINTF_64_BIT_MODIFIER"u (%.0f%%)\n",
++				"Send limit                       %" PRINTF_64_BIT_MODIFIER "u (%.0f%%)\n",
+ 				(long long unsigned int) s->BPSLimitByOutgoingBandwidthLimit,
+ 				100.0f * s->valueOverLastSecond[ACTUAL_BYTES_SENT] / s->BPSLimitByOutgoingBandwidthLimit
+ 				);
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/raknet/RakPeer.cpp /home/claude/src/handheld/src/raknet/RakPeer.cpp
+--- r/handheld/src/raknet/RakPeer.cpp	2026-12-07 20:49:11.000000000 +0000
++++ /home/claude/src/handheld/src/raknet/RakPeer.cpp	2026-12-07 22:41:53.248729993 +0000
+@@ -124,7 +124,7 @@
+ #pragma warning(disable:4309) // 'initializing' : truncation of constant value
+ #endif
+ // Make sure highest bit is 0, so isValid in DatagramHeaderFormat is false
+-static const char OFFLINE_MESSAGE_DATA_ID[16]={0x00,0xFF,0xFF,0x00,0xFE,0xFE,0xFE,0xFE,0xFD,0xFD,0xFD,0xFD,0x12,0x34,0x56,0x78};
++static const char OFFLINE_MESSAGE_DATA_ID[16]={(char)0x00,(char)0xFF,(char)0xFF,(char)0x00,(char)0xFE,(char)0xFE,(char)0xFE,(char)0xFE,(char)0xFD,(char)0xFD,(char)0xFD,(char)0xFD,(char)0x12,(char)0x34,(char)0x56,(char)0x78};
+ 
+ struct PacketFollowedByData
+ {
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/raknet/Rand.cpp /home/claude/src/handheld/src/raknet/Rand.cpp
+--- r/handheld/src/raknet/Rand.cpp	2026-12-07 20:49:11.000000000 +0000
++++ /home/claude/src/handheld/src/raknet/Rand.cpp	2026-12-07 22:49:24.305072625 +0000
+@@ -142,8 +142,8 @@
+ 	// so-- that's why the only change I made is to restrict to odd seeds.
+ 	//
+ 
+-	register unsigned int x = ( seed | 1U ) & 0xFFFFFFFFU, *s = state;
+-	register int j;
++	unsigned int x = ( seed | 1U ) & 0xFFFFFFFFU, *s = state;
++	int j;
+ 
+ 	for ( left = 0, *s++ = x, j = N; --j;
+ 		*s++ = ( x *= 69069U ) & 0xFFFFFFFFU )
+@@ -154,8 +154,8 @@
+ 
+ unsigned int reloadMT( unsigned int *state, unsigned int *&next, int &left )
+ {
+-	register unsigned int * p0 = state, *p2 = state + 2, *pM = state + M, s0, s1;
+-	register int j;
++	unsigned int * p0 = state, *p2 = state + 2, *pM = state + M, s0, s1;
++	int j;
+ 
+ 	if ( left < -1 )
+ 		seedMT( 4357U );
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/raknet/ReliabilityLayer.cpp /home/claude/src/handheld/src/raknet/ReliabilityLayer.cpp
+--- r/handheld/src/raknet/ReliabilityLayer.cpp	2026-12-07 20:49:11.000000000 +0000
++++ /home/claude/src/handheld/src/raknet/ReliabilityLayer.cpp	2026-12-07 22:41:57.992508132 +0000
+@@ -1361,7 +1361,7 @@
+ #ifdef PRINT_TO_FILE_ROT
+ 						if (fp)
+ 						{
+-						fprintf(fp, "Heap push %i, %s, weight=%"PRINTF_64_BIT_MODIFIER"u. OI=%i. waiting on %i. SI=%i.\n", receivedPacketNumber, type, weight, internalPacket->orderingIndex.val, orderedReadIndex[internalPacket->orderingChannel].val, internalPacket->sequencingIndex);
++						fprintf(fp, "Heap push %i, %s, weight=%" PRINTF_64_BIT_MODIFIER "u. OI=%i. waiting on %i. SI=%i.\n", receivedPacketNumber, type, weight, internalPacket->orderingIndex.val, orderedReadIndex[internalPacket->orderingChannel].val, internalPacket->sequencingIndex);
+ 						fflush(fp);
+ 						}
+ #endif
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/raknet/SocketLayer.cpp /home/claude/src/handheld/src/raknet/SocketLayer.cpp
+--- r/handheld/src/raknet/SocketLayer.cpp	2026-12-07 20:49:11.000000000 +0000
++++ /home/claude/src/handheld/src/raknet/SocketLayer.cpp	2026-12-07 22:41:57.995492523 +0000
+@@ -1248,7 +1248,7 @@
+ #ifdef DEBUG_SENDTO_SPIKES
+ 		RakNetTime end = RakNet::GetTime();
+ 		static unsigned int callCount=1;
+-		RAKNET_DEBUG_PRINTF("%i. SendTo_PC, time=%"PRINTF_64_BIT_MODIFIER"u, elapsed=%"PRINTF_64_BIT_MODIFIER"u, length=%i, returned=%i, binaryAddress=%i, port=%i, file=%s, line=%i\n", callCount++, end, end-start, length, len, binaryAddress, port, file, line);
++		RAKNET_DEBUG_PRINTF("%i. SendTo_PC, time=%" PRINTF_64_BIT_MODIFIER "u, elapsed=%" PRINTF_64_BIT_MODIFIER "u, length=%i, returned=%i, binaryAddress=%i, port=%i, file=%s, line=%i\n", callCount++, end, end-start, length, len, binaryAddress, port, file, line);
+ #endif
+ 		if (len<0)
+ 		{
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/raknet/rdlmalloc.h /home/claude/src/handheld/src/raknet/rdlmalloc.h
+--- r/handheld/src/raknet/rdlmalloc.h	2026-12-07 20:49:12.000000000 +0000
++++ /home/claude/src/handheld/src/raknet/rdlmalloc.h	2026-12-07 22:20:52.048389733 +0000
+@@ -2005,7 +2005,7 @@
+ #        define malloc_getpagesize getpagesize()
+ #      else
+ #        ifndef LACKS_SYS_PARAM_H
+-#          include <sys/param.height>
++#          include <sys/param.h>
+ #        endif
+ #        ifdef EXEC_PAGESIZE
+ #          define malloc_getpagesize EXEC_PAGESIZE
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/world/level/storage/LevelData.cpp /home/claude/src/handheld/src/world/level/storage/LevelData.cpp
+--- r/handheld/src/world/level/storage/LevelData.cpp	2026-12-07 20:49:15.000000000 +0000
++++ /home/claude/src/handheld/src/world/level/storage/LevelData.cpp	2026-12-07 22:20:15.182089968 +0000
+@@ -1,3 +1,4 @@
++#include <stdint.h>
+ #include "LevelData.h"
+ 
+ LevelData::LevelData()
+@@ -102,13 +103,15 @@
+ 
+ void LevelData::v1_write( RakNet::BitStream& bitStream )
+ {
+-	bitStream.Write(seed);
++	// The v1 on-disk format was defined on 32-bit ARM, where 'long' is 4 bytes.
++	// Use fixed-width temporaries so 64-bit builds (arm64-v8a, x86_64) keep the format.
++	bitStream.Write((int32_t)seed);
+ 	bitStream.Write(xSpawn);
+ 	bitStream.Write(ySpawn);
+ 	bitStream.Write(zSpawn);
+-	bitStream.Write(time);
+-	bitStream.Write(sizeOnDisk);
+-	bitStream.Write(getEpochTimeS());
++	bitStream.Write((int32_t)time);
++	bitStream.Write((int32_t)sizeOnDisk);
++	bitStream.Write((int32_t)getEpochTimeS());
+ 	RakNet::RakString rakName = levelName.c_str();
+ 	bitStream.Write(rakName);
+ 	//LOGI("WBS: %d, %d, %d, %d, %d, %d\n", seed, xSpawn, ySpawn, zSpawn, time, sizeOnDisk);
+@@ -117,13 +120,19 @@
+ void LevelData::v1_read( RakNet::BitStream& bitStream, int storageVersion )
+ {
+ 	this->storageVersion = storageVersion;
+-	bitStream.Read(seed);
++	// See v1_write: fields are 32-bit on disk regardless of sizeof(long).
++	int32_t seed32 = 0, time32 = 0, size32 = 0, lastPlayed32 = 0;
++	bitStream.Read(seed32);
+ 	bitStream.Read(xSpawn);
+ 	bitStream.Read(ySpawn);
+ 	bitStream.Read(zSpawn);
+-	bitStream.Read(time);
+-	bitStream.Read(sizeOnDisk);
+-	bitStream.Read(lastPlayed);
++	bitStream.Read(time32);
++	bitStream.Read(size32);
++	bitStream.Read(lastPlayed32);
++	seed = seed32;
++	time = time32;
++	sizeOnDisk = size32;
++	lastPlayed = lastPlayed32;
+ 	RakNet::RakString rakName;
+ 	bitStream.Read(rakName);
+ 	levelName = rakName.C_String();
+diff -ruN -x android_modern -x .github -x ANDROID_MODERN.md -x build_android_modern.sh r/handheld/src/world/level/tile/NetherReactorPattern.cpp /home/claude/src/handheld/src/world/level/tile/NetherReactorPattern.cpp
+--- r/handheld/src/world/level/tile/NetherReactorPattern.cpp	2026-12-07 20:49:16.000000000 +0000
++++ /home/claude/src/handheld/src/world/level/tile/NetherReactorPattern.cpp	2026-12-07 22:41:53.247571999 +0000
+@@ -1,9 +1,11 @@
+ #include "NetherReactorPattern.h"
+ #include "Tile.h"
+ NetherReactorPattern::NetherReactorPattern( ) {
+-	const int goldId = Tile::goldBlock->id;
+-	const int stoneId = Tile::stoneBrick->id;
+-	const int netherCoreId = Tile::netherReactor->id;
++	// unsigned: brace-initialising the unsigned table below from int is a
++	// narrowing error in C++11 and later.
++	const unsigned int goldId = (unsigned int)Tile::goldBlock->id;
++	const unsigned int stoneId = (unsigned int)Tile::stoneBrick->id;
++	const unsigned int netherCoreId = (unsigned int)Tile::netherReactor->id;
+ 	const unsigned int types[3][3][3] =
+ 	{
+ 		// Level 0

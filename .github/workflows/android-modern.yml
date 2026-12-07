@@ -1,0 +1,30 @@
+# Builds the modernised Android APK on GitHub's hosted runners (which ship
+# with the Android SDK). Push this repository to GitHub, then download the
+# APK from the workflow run's "Artifacts" section.
+name: Android (modern)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Build debug APK
+        run: ./build_android_modern.sh debug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: minecraftpe-modern-debug-apk
+          path: handheld/project/android_modern/app/build/outputs/apk/debug/*.apk

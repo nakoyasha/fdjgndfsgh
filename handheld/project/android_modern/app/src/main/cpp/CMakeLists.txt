@@ -21,6 +21,9 @@ set(LEGACY_FLAGS
                                   # into crashes on arm64: keep it fatal
     -Wformat -Werror=format-security
     -Wno-deprecated-register -Wno-invalid-source-encoding -Wno-dangling-else -Wno-c++11-narrowing
+    # in-class 'static const' members without a definition only link when
+    # the compiler folds them; -O0 debug builds don't, so use -O1 there
+    $<$<CONFIG:Debug>:-O1>
 )
 
 # ---------------------------------------------------------------------------

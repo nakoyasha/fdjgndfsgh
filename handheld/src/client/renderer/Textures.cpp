@@ -8,6 +8,8 @@
 
 /*static*/ int  Textures::textureChanges = 0;
 /*static*/ bool Textures::MIPMAP = false;
+// out-of-class definition: InvalidId is odr-used (bound by reference in std::make_pair)
+const TextureId Textures::InvalidId;
 
 Textures::Textures( Options* options_, AppPlatform* platform_ )
 :	clamp(false),

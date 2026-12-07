@@ -1303,7 +1303,8 @@ void Minecraft::reloadOptions() {
 
     // @todo @fix Android and iOS behaves a bit differently when leaving
     //            an options screen (Android recreates OpenGL surface)
-    setSize(width, height);
+    // width/height are the safe-area size; setSize() wants the full surface size
+    setSize(fullWidth, fullHeight);
 }
 
 void Minecraft::_reloadInput() {

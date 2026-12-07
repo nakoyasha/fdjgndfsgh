@@ -23,13 +23,21 @@ void OptionsFile::save(const StringVector& settings) {
 }
 
 StringVector OptionsFile::getOptionStrings() {
+	// Returns alternating key, value entries from lines of the form "key:value"
+	// (the format written by Options::save()).
 	StringVector returnVector;
-	FILE* pFile = fopen(settingsPath.c_str(), "w");
+	FILE* pFile = fopen(settingsPath.c_str(), "r");
 	if(pFile != NULL) {
 		char lineBuff[128];
 		while(fgets(lineBuff, sizeof lineBuff, pFile)) {
-			if(strlen(lineBuff) > 2)
-				returnVector.push_back(std::string(lineBuff));
+			std::string line(lineBuff);
+			while (!line.empty() && (line[line.size()-1] == '\n' || line[line.size()-1] == '\r'))
+				line.erase(line.size()-1);
+			std::string::size_type split = line.find(':');
+			if (split == std::string::npos || split == 0)
+				continue;
+			returnVector.push_back(line.substr(0, split));
+			returnVector.push_back(line.substr(split + 1));
 		}
 		fclose(pFile);
 	}

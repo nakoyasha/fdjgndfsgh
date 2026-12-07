@@ -201,9 +201,12 @@ void Options::update()
         if (key == OptionStrings::Controls_Sensitivity) {
             float sens;
             if (readFloat(value, sens)) {
-                // sens is in range [0,1] with default/center at 0.5 (for aesthetics)
-                // We wanna map it to something like [0.3, 0.9] BUT keep 0.5 @ ~0.5...
-                sensitivity = 0.3f + std::pow(1.1f * sens, 1.3f) * 0.42f;
+                // The options file stores the value exactly as the slider sets it
+                // (Options::save), so read it back as-is. Re-applying a transform
+                // here would make the value drift on every reload.
+                if (sens < 0.0f) sens = 0.0f;
+                if (sens > 1.0f) sens = 1.0f;
+                sensitivity = sens;
             }
         }
 		if (key == OptionStrings::Controls_InvertMouse) {

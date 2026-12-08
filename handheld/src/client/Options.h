@@ -261,6 +261,8 @@ public:
     bool getBooleanValue(const Option* item) {
         if (item == &Option::INVERT_MOUSE)
             return invertYMouse;
+        if (item == &Option::GRAPHICS)
+            return fancyGraphics;
         if (item == &Option::VIEW_BOBBING)
             return bobView;
         if (item == &Option::ANAGLYPH)

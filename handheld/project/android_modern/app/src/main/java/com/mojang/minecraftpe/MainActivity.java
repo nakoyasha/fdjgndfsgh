@@ -17,6 +17,7 @@ import com.mojang.android.StringValue;
 import com.mojang.android.licensing.LicenseCodes;
 
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.NativeActivity;
 import android.content.Context;
 import android.content.DialogInterface;
@@ -273,6 +274,32 @@ public class MainActivity extends NativeActivity {
 		mDialog.setOwnerActivity(this);
 	}
 
+	private void createFullScreenDialog(boolean preventBackKey) {
+		Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
+		d.setCancelable(!preventBackKey);
+		d.setOnCancelListener(new OnCancelListener() {
+			public void onCancel(DialogInterface dialog) {
+				onDialogCanceled();
+			}
+		});
+		d.setOwnerActivity(this);
+		mDialog = d;
+	}
+
+	/** Keeps a full-screen dialog's content out of the system bars, cutout and keyboard. */
+	private void applyDialogInsets(final View content) {
+		if (Build.VERSION.SDK_INT < 30)
+			return;
+		content.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+			public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+				Insets i = insets.getInsets(WindowInsets.Type.systemBars()
+						| WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+				v.setPadding(i.left, i.top, i.right, i.bottom);
+				return WindowInsets.CONSUMED;
+			}
+		});
+	}
+
 	static private boolean _isPowerVr = false;
 	public void setIsPowerVR(boolean status) { MainActivity._isPowerVr = status; }
 	static public boolean isPowerVR() { return _isPowerVr; }
@@ -523,7 +550,14 @@ public class MainActivity extends NativeActivity {
 				if (isFinishing() || (Build.VERSION.SDK_INT >= 17 && isDestroyed()))
 					return;
 
-				createAlertDialog(okButtonId==0, cancelButtonId==0, preventBackKey);
+				// A layout that brings its own buttons (e.g. "create world") is shown
+				// as a real full-screen dialog; a stock AlertDialog adds a rounded
+				// panel and padding around it and doesn't respect the display cutout.
+				final boolean ownButtons = (okButtonId != 0 && okButtonId != -1);
+				if (ownButtons)
+					createFullScreenDialog(preventBackKey);
+				else
+					createAlertDialog(okButtonId==0, cancelButtonId==0, preventBackKey);
 				LayoutInflater li = LayoutInflater.from(MainActivity.this);
 
 				try {
@@ -541,7 +575,12 @@ public class MainActivity extends NativeActivity {
 								{ public void onClick(View v) { if (mDialog != null) mDialog.cancel(); }});
 					}
 
-					MainActivity.this.mDialog.setView(view);
+					if (ownButtons) {
+						applyDialogInsets(view);
+						MainActivity.this.mDialog.setContentView(view);
+					} else {
+						((AlertDialog) MainActivity.this.mDialog).setView(view);
+					}
 
 					if (viewIds != null)
 						for (int viewId : viewIds) {
@@ -641,7 +680,7 @@ public class MainActivity extends NativeActivity {
 	public int getUserInputStatus() { return _userInputStatus; }
 	public String[] getUserInputString() { return _userInputText; }
 
-	private AlertDialog mDialog;
+	private Dialog mDialog;
 	private final DateFormat DateFormat = new SimpleDateFormat();
 
 	@SuppressWarnings("deprecation")

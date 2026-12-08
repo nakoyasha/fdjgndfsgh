@@ -3,6 +3,8 @@
 const char* OptionStrings::Multiplayer_Username        = "mp_username";
 const char* OptionStrings::Multiplayer_ServerVisible   = "mp_server_visible_default";
 
+const char* OptionStrings::Graphics_AmbientOcclusion = "gfx_ao";
+const char* OptionStrings::Graphics_ViewBobbing      = "gfx_bobbing";
 const char* OptionStrings::Graphics_Fancy              = "gfx_fancygraphics";
 const char* OptionStrings::Graphics_LowQuality         = "gfx_lowquality";
 

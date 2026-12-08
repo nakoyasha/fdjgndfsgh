@@ -19,7 +19,7 @@ void OptionsGroup::setupPositions() {
 		(*it)->setupPositions();
 		curY += (*it)->height + 3;
 	}
-	height = curY;
+	height = curY - y; // relative height (curY is absolute)
 }
 
 void OptionsGroup::render( Minecraft* minecraft, int xm, int ym ) {
@@ -58,7 +58,7 @@ void OptionsGroup::createProgressSlider( const Options::Option* option, Minecraf
 									minecraft->options.getProgrssMax(option));
 	element->width = 100;
 	element->height = 20;
-	OptionsItem* item = new OptionsItem(label, element);
+	OptionsItem* item = new OptionsItem(I18n::get(option->getCaptionId()), element);
 	addChild(item);
 	setupPositions();
 }

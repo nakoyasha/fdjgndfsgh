@@ -49,7 +49,7 @@ void OptionsScreen::init() {
 	def.setSrc(IntRectangle(150, 0, (int)def.width, (int)def.height));
 	btnClose->setImageDef(def, true);
 
-	categoryButtons.push_back(new Touch::TButton(2, "Login"));
+	categoryButtons.push_back(new Touch::TButton(2, "Online"));
 	categoryButtons.push_back(new Touch::TButton(3, "Game"));
 	categoryButtons.push_back(new Touch::TButton(4, "Controls"));
 	categoryButtons.push_back(new Touch::TButton(5, "Graphics"));
@@ -102,6 +102,9 @@ void OptionsScreen::removed()
 }
 void OptionsScreen::buttonClicked( Button* button ) {
 	if(button == btnClose) {
+		// Sliders only change the in-memory value; write everything out first so
+		// reloadOptions() (which re-reads the file) keeps what was just set.
+		minecraft->options.save();
 		minecraft->reloadOptions();
 		minecraft->screenChooser.setScreen(SCREEN_STARTMENU);
 	} else if(button->id > 1 && button->id < 7) {
@@ -130,10 +133,27 @@ void OptionsScreen::generateOptionScreens() {
 	optionPanes.push_back(new OptionsPane());
 	optionPanes.push_back(new OptionsPane());
 	optionPanes.push_back(new OptionsPane());
-	// Mojang Pane
-	optionPanes[0]->createOptionsGroup("options.group.mojang")
-		//.addOptionItem(&Options::Option::THIRD_PERSON, minecraft);
-		.addOptionItem(&Options::Option::SENSITIVITY, minecraft);
+	// Online
+	optionPanes[0]->createOptionsGroup("options.group.multiplayer")
+		.addOptionItem(&Options::Option::SERVER_VISIBLE, minecraft);
+
+	// Game
+	optionPanes[1]->createOptionsGroup("options.group.game")
+		.addOptionItem(&Options::Option::VIEW_BOBBING, minecraft);
+
+	// Controls
+	optionPanes[2]->createOptionsGroup("options.group.input")
+		.addOptionItem(&Options::Option::SENSITIVITY, minecraft)
+		.addOptionItem(&Options::Option::INVERT_MOUSE, minecraft)
+		.addOptionItem(&Options::Option::LEFT_HANDED, minecraft)
+		.addOptionItem(&Options::Option::USE_TOUCH_JOYPAD, minecraft);
+	optionPanes[2]->createOptionsGroup("options.group.feedback")
+		.addOptionItem(&Options::Option::DESTROY_VIBRATION, minecraft);
+
+	// Graphics
+	optionPanes[3]->createOptionsGroup("options.group.graphics")
+		.addOptionItem(&Options::Option::GRAPHICS, minecraft)
+		.addOptionItem(&Options::Option::AMBIENT_OCCLUSION, minecraft);
 // 	int mojangGroup = optionPanes[0]->createOptionsGroup("Mojang");
 // 	static const int arr[] = {5,4,3,15};
 // 	std::vector<int> vec (arr, arr + sizeof(arr) / sizeof(arr[0]) );

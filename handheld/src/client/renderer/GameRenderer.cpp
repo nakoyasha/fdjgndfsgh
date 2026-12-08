@@ -176,6 +176,13 @@ void GameRenderer::render(float a) {
 			if (mc->screen && mc->screen->hasClippingArea(screenScissorArea))
 				useScreenScissor = true;
 
+			// The clipping area is in safe-area (GUI) coordinates, but the world is
+			// drawn on the whole surface, including behind the display cutout. With a
+			// safe-area inset the scissor would leave bare strips along the edges
+			// (and show the world shrunk), so draw the world unclipped instead.
+			if (mc->safeLeft || mc->safeTop || mc->safeRight || mc->safeBottom)
+				useScreenScissor = false;
+
 			renderLevel(a);
 			hasClearedColorBuffer = true;
 
